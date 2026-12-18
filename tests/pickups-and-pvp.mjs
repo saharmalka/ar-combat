@@ -38,7 +38,8 @@ try {
     await page.waitForTimeout(500);
     await page.check('#chk-demo');
     await page.click('#btn-solo');
-    await page.waitForTimeout(800);
+    await page.evaluate(() => window.__game.scene3d.readyPromise);
+    await page.waitForTimeout(350);
 
     // Verify 4 floating pickups spawned in world space
     const pkCount = await page.evaluate(() => window.__game.scene3d.pickups.items.size);
@@ -55,7 +56,7 @@ try {
       g.ammo.scar.reserve = 60;
     });
 
-    // Wait ~180ms (halfway through 0.35s Aim-to-Pick-Up lock) -> capture v2-03-floating-pickups.png!
+    // Wait ~180ms (halfway through 0.35s Aim-to-Pick-Up lock) -> capture v3-03-glb-pickups.png!
     await page.waitForTimeout(190);
     const midLock = await page.evaluate(() => ({
       ringVisible: !document.getElementById('pickup-ring').classList.contains('hidden'),
@@ -63,8 +64,8 @@ try {
       prog: window.__game.scene3d.pickups.hoverProgress
     }));
     assert.equal(midLock.ringVisible, true, 'Aim-to-Pick-Up ring should appear when aiming at floating weapon');
-    assert.equal(midLock.lbl, 'MP7');
-    await page.screenshot({ path: OUT + 'v2-03-floating-pickups.png' });
+    assert.equal(midLock.lbl, 'MP5A5');
+    await page.screenshot({ path: OUT + 'v3-03-glb-pickups.png' });
 
     // Hold aim to finish automatic weapon pickup (~300ms more)
     await page.waitForFunction(() => window.__game.weaponId === 'smg', { timeout: 3000 });

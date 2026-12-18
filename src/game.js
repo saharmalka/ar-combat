@@ -10,7 +10,7 @@ import { PersonDetector } from './aiDetector.js';
 import { InputController, needsMotionPermission } from './input.js';
 import { NetManager } from './net.js';
 
-export const APP_VERSION = 'v0.2.0';
+export const APP_VERSION = 'v0.3.0';
 
 const $ = (id) => document.getElementById(id);
 const RING_CIRCUMFERENCE = 2 * Math.PI * 26;
@@ -116,6 +116,25 @@ export class ARCombatGame {
         $('dur-group').querySelectorAll('.seg').forEach((x) => x.classList.toggle('active', x === btn));
       };
     });
+
+    // Hebrew Graphics Quality setting (בינונית / גבוהה), persisted in localStorage
+    const savedGfx = (() => {
+      try { return localStorage.getItem('ar_combat_gfx_quality') || 'high'; } catch { return 'high'; }
+    })();
+    this.graphicsQuality = savedGfx === 'medium' ? 'medium' : 'high';
+    this.scene3d.setGraphicsQuality(this.graphicsQuality);
+    const gfxGroup = $('gfx-group');
+    if (gfxGroup) {
+      gfxGroup.querySelectorAll('.seg').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.gfx === this.graphicsQuality);
+        btn.onclick = () => {
+          this.graphicsQuality = btn.dataset.gfx === 'medium' ? 'medium' : 'high';
+          try { localStorage.setItem('ar_combat_gfx_quality', this.graphicsQuality); } catch {}
+          this.scene3d.setGraphicsQuality(this.graphicsQuality);
+          gfxGroup.querySelectorAll('.seg').forEach((x) => x.classList.toggle('active', x === btn));
+        };
+      });
+    }
 
     $('chk-demo').onchange = (e) => { this.forceDemo = e.target.checked; };
     $('inp-name').oninput = (e) => { this.playerName = e.target.value.trim() || 'שחקן'; };

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { createWeaponMaterials } from './pbrTextures.js';
+import { loadAllWeaponGLBs, cloneWeaponForRig, getGlowTexture } from './modelLoader.js';
 
 function makeMuzzleFlashTexture() {
   const c = document.createElement('canvas');
@@ -110,6 +111,20 @@ function buildMuzzleFlashGroup(tex) {
   p3.position.z = -0.15;
   g.add(p3);
 
+  // Soft volumetric additive bloom halo (alpha-preserving over live camera!)
+  const haloMat = new THREE.SpriteMaterial({
+    map: getGlowTexture(),
+    color: 0xffaa33,
+    transparent: true,
+    opacity: 0.85,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  });
+  const halo = new THREE.Sprite(haloMat);
+  halo.scale.set(0.38, 0.38, 1);
+  halo.userData.isBloomHalo = true;
+  g.add(halo);
+  g.userData.bloomHalo = halo;
   g.visible = false;
   return g;
 }
@@ -419,8 +434,27 @@ export class WeaponRig {
     this.shellGeo = new THREE.CylinderGeometry(0.0055, 0.006, 0.026, 8);
     this.shellGeo.rotateZ(Math.PI / 2);
 
+    this.bloomEnabled = true;
+    this.glbLoaded = false;
     this.activeId = 'scar';
     this.setWeaponImmediate('scar');
+
+    // Asynchronously load real sculpted GLB weapon models & hot-swap seamlessly
+    this.readyPromise = loadAllWeaponGLBs().then((loaded) => {
+      for (const id of Object.keys(this.models)) {
+        const glbEntry = cloneWeaponForRig(id);
+        if (!glbEntry) continue;
+        const old = this.models[id];
+        this.rig.remove(old.root);
+        glbEntry.root.visible = (id === this.activeId);
+        this.rig.add(glbEntry.root);
+        this.models[id] = glbEntry;
+      }
+      this.glbLoaded = Object.keys(loaded).length > 0;
+      this.setBloomEnabled(this.bloomEnabled);
+      this.setWeaponImmediate(this.activeId);
+      return this.glbLoaded;
+    });
 
     // Animation state
     this.recoilZ = 0;
@@ -475,6 +509,16 @@ export class WeaponRig {
   setADS(active, hideModelForScope = false) {
     this.adsTarget = active;
     this.hiddenForScope = active && hideModelForScope;
+  }
+
+  setBloomEnabled(enabled) {
+    this.bloomEnabled = !!enabled;
+    if (this.muzzleFlash && this.muzzleFlash.userData.bloomHalo) {
+      this.muzzleFlash.userData.bloomHalo.visible = this.bloomEnabled;
+    }
+    this.rig.traverse((o) => {
+      if (o.userData && o.userData.isBloomHalo) o.visible = this.bloomEnabled;
+    });
   }
 
   setSway(dx, dy) {
@@ -599,7 +643,7 @@ export class WeaponRig {
     this.recoilPitch *= decay;
     this.recoilRoll *= decay;
     this.slideKick *= Math.exp(-dt * 24);
-    if (m.slide) m.slide.position.z = this.slideKick;
+    if (m.slide) m.slide.position.z = (m.baseSlideZ || 0) + this.slideKick;
 
     if (this.flashTimer > 0) {
       this.flashTimer -= dt;

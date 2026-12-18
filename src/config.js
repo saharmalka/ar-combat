@@ -23,8 +23,8 @@ export const WEAPONS = {
   },
   smg: {
     id: 'smg',
-    name: 'MP7',
-    shortName: 'MP7',
+    name: 'MP5A5',
+    shortName: 'MP5',
     heName: 'תת-מקלע טקטי',
     auto: true,
     rpm: 940,
@@ -43,8 +43,8 @@ export const WEAPONS = {
   },
   pistol: {
     id: 'pistol',
-    name: 'Glock 19',
-    shortName: 'G19',
+    name: 'P226',
+    shortName: 'P226',
     heName: 'אקדח טקטי',
     auto: false,
     rpm: 440,
@@ -94,7 +94,7 @@ export const SHIRT_COLORS = [
 
 export const PICKUP_TYPES = {
   weapon_scar: { kind: 'weapon', weaponId: 'scar', label: 'SCAR-L', toast: 'אספת SCAR-L!', color: '#d4b483' },
-  weapon_smg: { kind: 'weapon', weaponId: 'smg', label: 'MP7', toast: 'אספת MP7 טקטי!', color: '#78b7ff' },
+  weapon_smg: { kind: 'weapon', weaponId: 'smg', label: 'MP5A5', toast: 'אספת MP5A5 טקטי!', color: '#78b7ff' },
   weapon_sniper: { kind: 'weapon', weaponId: 'sniper', label: 'M24 צלפים', toast: 'אספת רובה צלפים M24!', color: '#c792ea' },
   ammo: { kind: 'ammo', label: '+1 מחסנית', toast: '+1 מחסנית', color: '#ffb300' },
   shield: { kind: 'shield', label: '+50 מגן', toast: '+50 מגן', color: '#4fc3f7' },

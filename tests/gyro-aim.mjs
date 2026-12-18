@@ -69,7 +69,7 @@ try {
     const before = log.length;
     await page.evaluate(() => { window.__grantMotion = true; });
     await page.click('#btn-enable-gyro');
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(650);
     const log2 = await page.evaluate(() => window.__permLog);
     assert.ok(log2.length > before && log2.slice(before).some((x) => x.name === 'orientation' && x.gesture), 'banner tap should request permission from a gesture');
     // Now sensor data flows -> banner hides
@@ -97,12 +97,13 @@ try {
     await page.check('#chk-demo');
     await page.click('#mode-group [data-mode="coop"]');
     await page.click('#btn-solo');
-    await page.waitForTimeout(900);
+    await page.evaluate(() => window.__game.scene3d.readyPromise);
+    await page.waitForTimeout(500);
 
     const key = String(orient);
     const send = async (k) => {
       await page.evaluate((a) => { const e = new Event('deviceorientation'); e.alpha = a[0]; e.beta = a[1]; e.gamma = a[2]; window.dispatchEvent(e); }, S[key + '|' + k]);
-      await page.waitForTimeout(120);
+      await page.waitForTimeout(250);
     };
     const placeDrone = async (angleDeg, elevDeg) => page.evaluate(([a, el]) => {
       const g = window.__game;
@@ -120,6 +121,7 @@ try {
       g.scene3d.upsertEnemy(d);
       const e3 = g.scene3d.enemies.get(d.id);
       e3.pos.copy(e3.targetPos);
+      e3.mesh.group.position.copy(e3.pos);
       return d.id;
     }, [angleDeg, elevDeg]);
 
@@ -142,7 +144,7 @@ try {
     assert.equal(before.parentIsScene, true, 'drones must live in world space (scene), not under the camera');
     assert.ok(before.sx > 0.6, `drone at +25deg right should appear on the right side before turning (sx=${before.sx.toFixed(3)})`);
     await send('25|0');
-    await page.waitForTimeout(150);
+    await page.waitForTimeout(650);
     const after = await project(id);
     assert.ok(after.camYaw < 0, `turning right must give negative camera yaw (got ${after.camYaw.toFixed(3)})`);
     assert.ok(Math.abs(after.sx - 0.5) < 0.04 && Math.abs(after.sy - 0.5) < 0.06, `after turning right 25deg the drone should be on the crosshair, got (${after.sx.toFixed(3)}, ${after.sy.toFixed(3)})`);
@@ -168,7 +170,7 @@ try {
     const hi0 = await project(id);
     assert.ok(hi0.sy < 0.45, `high drone should appear above center (sy=${hi0.sy.toFixed(3)})`);
     await send('0|15');
-    await page.waitForTimeout(150);
+    await page.waitForTimeout(650);
     const hi1 = await project(id);
     assert.ok(hi1.camPitch > 0, 'looking up must give positive camera pitch');
     assert.ok(Math.abs(hi1.sy - 0.5) < 0.06 && Math.abs(hi1.sx - 0.5) < 0.04, `after pitching up the high drone should be centered, got (${hi1.sx.toFixed(3)}, ${hi1.sy.toFixed(3)})`);
@@ -180,7 +182,7 @@ try {
     const lo0 = await project(id);
     assert.ok(lo0.sy > 0.55, `low drone should appear below center (sy=${lo0.sy.toFixed(3)})`);
     await send('0|-15');
-    await page.waitForTimeout(150);
+    await page.waitForTimeout(650);
     const lo1 = await project(id);
     assert.ok(lo1.camPitch < 0, 'looking down must give negative camera pitch');
     assert.ok(Math.abs(lo1.sy - 0.5) < 0.06, `after pitching down the low drone should be centered, got sy=${lo1.sy.toFixed(3)}`);

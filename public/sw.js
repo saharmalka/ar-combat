@@ -1,4 +1,4 @@
-const CACHE = 'ar-combat-v1';
+const CACHE = 'ar-combat-v0.3.0';
 self.addEventListener('install', (e) => {
   self.skipWaiting();
 });

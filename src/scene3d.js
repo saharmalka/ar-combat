@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
+import { getGlowTexture } from './modelLoader.js';
 import { WeaponRig } from './weapons3d.js';
 import { PickupManager } from './pickups3d.js';
 import { createWeaponMaterials } from './pbrTextures.js';
@@ -198,6 +200,8 @@ function buildEnemyMesh(type) {
   return { group: g, rotors, laser, hpFill, bodyMat };
 }
 
+const BASE = (import.meta.env && import.meta.env.BASE_URL) ? import.meta.env.BASE_URL : './';
+
 export class Scene3D {
   constructor(canvas) {
     this.canvas = canvas;
@@ -207,30 +211,79 @@ export class Scene3D {
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.18;
+    this.renderer.toneMappingExposure = 1.15;
+    // Real self-shadowing (tight frustum on camera-following key light)
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     this.scene = new THREE.Scene();
+    this.graphicsQuality = 'high';
+    this.bloomEnabled = true;
+    this.hdriLoaded = false;
 
-    // Realistic PBR environment reflections (RoomEnvironment via PMREMGenerator)
+    // Instant fallback environment via RoomEnvironment so startup is never blocked
     const pmrem = new THREE.PMREMGenerator(this.renderer);
+    pmrem.compileEquirectangularShader();
     this.envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     this.scene.environment = this.envTex;
     this.scene.environmentIntensity = 1.15;
-    pmrem.dispose();
+
+    // Load real Poly Haven CC0 1K HDRI (studio_small_09_1k.hdr) asynchronously
+    this.hdriPromise = new Promise((resolve) => {
+      const rgbe = new RGBELoader();
+      rgbe.setDataType(THREE.HalfFloatType);
+      rgbe.load(
+        BASE + 'env/studio_small_09_1k.hdr',
+        (hdrTex) => {
+          const envRT = pmrem.fromEquirectangular(hdrTex);
+          const oldEnv = this.envTex;
+          this.envTex = envRT.texture;
+          this.scene.environment = this.envTex;
+          this.scene.environmentIntensity = this.graphicsQuality === 'high' ? 1.25 : 1.05;
+          hdrTex.dispose();
+          if (oldEnv) oldEnv.dispose();
+          pmrem.dispose();
+          this.hdriLoaded = true;
+          resolve(true);
+        },
+        undefined,
+        (err) => {
+          console.warn('[AR-Combat] HDRI fallback to RoomEnvironment:', err);
+          pmrem.dispose();
+          resolve(false);
+        }
+      );
+    });
 
     this.camera = new THREE.PerspectiveCamera(BASE_FOV, window.innerWidth / window.innerHeight, 0.04, 80);
     this.camera.rotation.order = 'YXZ';
     this.scene.add(this.camera);
 
-    // Dynamic key & rim tactical lights
-    const hemi = new THREE.HemisphereLight(0xe6f0ff, 0x2c3340, 1.0);
+    // Dynamic ambient & rim lights
+    const hemi = new THREE.HemisphereLight(0xeef4ff, 0x262d3a, 0.85);
     this.scene.add(hemi);
-    const key = new THREE.DirectionalLight(0xfff5e4, 1.4);
-    key.position.set(5, 10, 6);
-    this.scene.add(key);
-    const rim = new THREE.DirectionalLight(0x7cb8ff, 0.7);
+    const rim = new THREE.DirectionalLight(0x7cb8ff, 0.75);
     rim.position.set(-6, 4, -7);
     this.scene.add(rim);
+
+    // Tight camera-following key DirectionalLight for crisp weapon self-shadowing (1024x1024)
+    this.shadowKeyLight = new THREE.DirectionalLight(0xfff6e8, 1.55);
+    this.shadowKeyLight.position.set(0.85, 1.35, 0.75);
+    this.shadowKeyLight.castShadow = true;
+    this.shadowKeyLight.shadow.mapSize.set(1024, 1024);
+    this.shadowKeyLight.shadow.camera.near = 0.2;
+    this.shadowKeyLight.shadow.camera.far = 4.2;
+    this.shadowKeyLight.shadow.camera.left = -0.85;
+    this.shadowKeyLight.shadow.camera.right = 0.85;
+    this.shadowKeyLight.shadow.camera.top = 0.85;
+    this.shadowKeyLight.shadow.camera.bottom = -0.85;
+    this.shadowKeyLight.shadow.bias = -0.0005;
+    this.shadowKeyLight.shadow.normalBias = 0.015;
+    this.shadowKeyTarget = new THREE.Object3D();
+    this.shadowKeyTarget.position.set(0, -0.12, -0.55);
+    this.camera.add(this.shadowKeyLight);
+    this.camera.add(this.shadowKeyTarget);
+    this.shadowKeyLight.target = this.shadowKeyTarget;
 
     this.demoRoom = buildDemoCorridor();
     this.demoRoom.visible = false;
@@ -254,8 +307,22 @@ export class Scene3D {
 
     this.targetFov = BASE_FOV;
     this.demoVisible = false;
+    this.glowFlashes = [];
+    this.readyPromise = Promise.all([this.hdriPromise, this.weapons.readyPromise]);
 
     window.addEventListener('resize', () => this.resize());
+  }
+
+  setGraphicsQuality(quality) {
+    const high = quality !== 'medium';
+    this.graphicsQuality = high ? 'high' : 'medium';
+    this.bloomEnabled = high;
+    this.renderer.shadowMap.enabled = high;
+    this.shadowKeyLight.castShadow = high;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, high ? 2 : 1.5));
+    this.scene.environmentIntensity = high ? 1.25 : 1.05;
+    this.weapons.setBloomEnabled(high);
+    this.pickups.setBloomEnabled(high);
   }
 
   resize() {
@@ -314,6 +381,19 @@ export class Scene3D {
     mesh.scale.set(1, 1, len);
     mesh.position.copy(startWorld).addScaledVector(dir, len * 0.55);
     mesh.lookAt(endWorld);
+    // Alpha-preserving selective bloom outer sheath on tracer
+    if (this.bloomEnabled) {
+      const bloomMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: 0.34,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const bloomMesh = new THREE.Mesh(this.tracerGeo, bloomMat);
+      bloomMesh.scale.set(3.4, 3.4, 1.05);
+      mesh.add(bloomMesh);
+    }
     this.enemyRoot.add(mesh);
     this.tracers.push({
       mesh,
@@ -325,6 +405,7 @@ export class Scene3D {
   }
 
   spawnHitSparks(pos) {
+    this.spawnGlowFlash(pos, 0xffd54f, 0.95, 0.16);
     for (let i = 0; i < 8; i++) {
       const mat = new THREE.MeshBasicMaterial({ color: i % 2 === 0 ? 0xffeb3b : 0xff7043 });
       const m = new THREE.Mesh(this.partGeo, mat);
@@ -392,7 +473,25 @@ export class Scene3D {
     }
   }
 
+  spawnGlowFlash(pos, colorHex = 0xff9838, size = 1.6, life = 0.28) {
+    if (!this.bloomEnabled) return;
+    const mat = new THREE.SpriteMaterial({
+      map: getGlowTexture(),
+      color: colorHex,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const sp = new THREE.Sprite(mat);
+    sp.position.copy(pos);
+    sp.scale.set(size, size, 1);
+    this.enemyRoot.add(sp);
+    this.glowFlashes.push({ sprite: sp, life, maxLife: life, baseSize: size });
+  }
+
   spawnExplosion(pos) {
+    this.spawnGlowFlash(pos, 0xff8c24, 2.4, 0.36);
     const palette = [0xff5722, 0xff9800, 0xffeb3b, 0xffffff];
     for (let i = 0; i < 24; i++) {
       const mat = new THREE.MeshBasicMaterial({ color: palette[i % palette.length] });
@@ -435,6 +534,22 @@ export class Scene3D {
     }
 
     this.weapons.update(dt);
+
+    // Update alpha-preserving bloom glow flashes
+    for (let i = this.glowFlashes.length - 1; i >= 0; i--) {
+      const gf = this.glowFlashes[i];
+      gf.life -= dt;
+      if (gf.life <= 0) {
+        this.enemyRoot.remove(gf.sprite);
+        gf.sprite.material.dispose();
+        this.glowFlashes.splice(i, 1);
+        continue;
+      }
+      const frac = gf.life / gf.maxLife;
+      gf.sprite.material.opacity = frac * 0.9;
+      const s = gf.baseSize * (1.35 - frac * 0.35);
+      gf.sprite.scale.set(s, s, 1);
+    }
 
     // Update glowing tracer streaks
     for (let i = this.tracers.length - 1; i >= 0; i--) {

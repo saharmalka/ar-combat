@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { PICKUP_TYPES, PICKUP_HOVER_SEC, PICKUP_RESPAWN_MS } from './config.js';
 import { createWeaponMaterials } from './pbrTextures.js';
+import { cloneWeaponForPickup, loadAllWeaponGLBs, getGlowTexture } from './modelLoader.js';
 import { buildWeaponModel } from './weapons3d.js';
 
 function makeLabelSprite(text, accentHex) {
@@ -80,12 +81,18 @@ function buildPickupGroup(typeKey) {
   const root = new THREE.Group();
   const visual = new THREE.Group();
 
+  let usingGLB = false;
   if (cfg.kind === 'weapon') {
-    const built = buildWeaponModel(cfg.weaponId, mats);
-    built.root.scale.setScalar(1.55);
-    // Center the weapon around origin for clean rotation
-    built.root.position.set(0, 0, 0.15);
-    visual.add(built.root);
+    const glb = cloneWeaponForPickup(cfg.weaponId);
+    if (glb) {
+      visual.add(glb);
+      usingGLB = true;
+    } else {
+      const built = buildWeaponModel(cfg.weaponId, mats);
+      built.root.scale.setScalar(1.55);
+      built.root.position.set(0, 0, 0.15);
+      visual.add(built.root);
+    }
   } else if (cfg.kind === 'ammo') {
     visual.add(buildAmmoMagMesh(mats));
   } else if (cfg.kind === 'shield') {
@@ -111,7 +118,21 @@ function buildPickupGroup(typeKey) {
   label.position.set(0, 0.46, 0);
   root.add(label);
 
-  return { root, visual, ring, label };
+  // Subtle alpha-preserving additive glow sprite beneath floating pickup
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: getGlowTexture(),
+    color: new THREE.Color(cfg.color),
+    transparent: true,
+    opacity: 0.42,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  }));
+  glow.scale.set(1.15, 1.15, 1);
+  glow.position.y = -0.18;
+  glow.userData.isBloomHalo = true;
+  root.add(glow);
+
+  return { root, visual, ring, label, glow, usingGLB };
 }
 
 const POOL_KEYS = ['weapon_smg', 'ammo', 'weapon_sniper', 'shield', 'weapon_scar', 'medkit'];
@@ -129,6 +150,28 @@ export class PickupManager {
     this.hoverProgress = 0; // 0..1
     this.bursts = [];
     this.burstGeo = new THREE.BoxGeometry(0.06, 0.06, 0.06);
+    this.bloomEnabled = true;
+
+    // Upgrade any already-spawned placeholder weapon pickups once real GLBs finish loading
+    loadAllWeaponGLBs().then(() => this.upgradeToGLBs());
+  }
+
+  setBloomEnabled(enabled) {
+    this.bloomEnabled = !!enabled;
+    for (const item of this.items.values()) {
+      if (item.mesh.glow) item.mesh.glow.visible = this.bloomEnabled;
+    }
+  }
+
+  upgradeToGLBs() {
+    for (const item of this.items.values()) {
+      if (item.cfg.kind !== 'weapon' || item.mesh.usingGLB) continue;
+      const glb = cloneWeaponForPickup(item.cfg.weaponId);
+      if (!glb) continue;
+      while (item.mesh.visual.children.length) item.mesh.visual.remove(item.mesh.visual.children[0]);
+      item.mesh.visual.add(glb);
+      item.mesh.usingGLB = true;
+    }
   }
 
   clear() {
