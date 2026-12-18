@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#0b0e13" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <title>AR Combat — קרב מצלמה ביתי</title>
+</head>
+<body>
+  <!-- Live Rear Camera Feed -->
+  <video id="cam-video" playsinline autoplay muted></video>
+
+  <!-- 3D Transparent WebGL Layer (Weapons + Co-op Enemies + Demo Corridor) -->
+  <canvas id="gl-canvas"></canvas>
+
+  <!-- Sniper 2.5x Mil-Dot Scope Overlay -->
+  <div id="sniper-scope" class="hidden" aria-hidden="true">
+    <svg viewBox="0 0 1000 500" preserveAspectRatio="xMidYMid slice">
+      <defs>
+        <mask id="scope-mask">
+          <rect width="1000" height="500" fill="white" />
+          <circle cx="500" cy="250" r="195" fill="black" />
+        </mask>
+      </defs>
+      <rect width="1000" height="500" fill="rgba(0,0,0,0.92)" mask="url(#scope-mask)" />
+      <circle cx="500" cy="250" r="195" fill="none" stroke="rgba(255,255,255,0.45)" stroke-width="2" />
+      <line x1="305" y1="250" x2="695" y2="250" stroke="rgba(255,255,255,0.85)" stroke-width="1.2" />
+      <line x1="500" y1="55" x2="500" y2="445" stroke="rgba(255,255,255,0.85)" stroke-width="1.2" />
+      <!-- Mil-dots -->
+      <circle cx="440" cy="250" r="2.6" fill="#fff" />
+      <circle cx="470" cy="250" r="2.6" fill="#fff" />
+      <circle cx="530" cy="250" r="2.6" fill="#fff" />
+      <circle cx="560" cy="250" r="2.6" fill="#fff" />
+      <circle cx="500" cy="190" r="2.6" fill="#fff" />
+      <circle cx="500" cy="220" r="2.6" fill="#fff" />
+      <circle cx="500" cy="280" r="2.6" fill="#fff" />
+      <circle cx="500" cy="310" r="2.6" fill="#fff" />
+      <circle cx="500" cy="250" r="2.8" fill="#ff3b30" />
+    </svg>
+    <div class="scope-tag" dir="ltr">M24 • 2.5×</div>
+  </div>
+
+  <!-- Minimalist Crisp White Semi-Transparent HUD -->
+  <div id="hud" class="hidden">
+    <!-- Top Compact Status Strip -->
+    <header class="hud-top">
+      <div class="hud-group hud-vitals">
+        <div class="bar-wrap" title="חיים">
+          <span class="bar-lbl">HP</span>
+          <div class="bar-track"><div id="hp-fill" class="bar-fill hp" style="width:100%"></div></div>
+          <span id="hp-val" class="bar-num">100</span>
+        </div>
+        <div class="bar-wrap" title="מגן">
+          <span class="bar-lbl">SH</span>
+          <div class="bar-track"><div id="sh-fill" class="bar-fill sh" style="width:100%"></div></div>
+          <span id="sh-val" class="bar-num">50</span>
+        </div>
+      </div>
+
+      <div class="hud-group hud-center-info">
+        <span id="hud-timer" class="hud-pill mono">05:00</span>
+        <span id="hud-score" class="hud-pill">הריגות: <b id="kills-val">0</b></span>
+        <span id="hud-wave" class="hud-pill hidden">גל <b id="wave-val">1</b></span>
+        <span id="hud-room" class="hud-pill hidden mono">חדר <b id="room-val">----</b></span>
+        <span id="hud-ai-badge" class="hud-pill ai-badge hidden"><i class="dot"></i><span id="ai-text">AI</span></span>
+      </div>
+
+      <div class="hud-group hud-ammo-actions">
+        <div class="ammo-box">
+          <span id="weapon-name" class="wpn-name">M4A1</span>
+          <span class="ammo-nums mono"><b id="ammo-mag">30</b><span class="ammo-sep">/</span><span id="ammo-res">120</span></span>
+        </div>
+        <button id="btn-scoreboard" class="hud-mini-btn" title="לוח תוצאות">לוח</button>
+        <button id="btn-exit" class="hud-mini-btn" title="תפריט">✕</button>
+      </div>
+    </header>
+
+    <!-- AI Target Lock Bracket (over detected person in crosshair) -->
+    <div id="ai-target-box" class="hidden">
+      <span class="corner tl"></span><span class="corner tr"></span>
+      <span class="corner bl"></span><span class="corner br"></span>
+      <span id="ai-target-lbl" class="ai-target-lbl">מטרה</span>
+    </div>
+
+    <!-- Center 4-Line Minimalist FPS Crosshair -->
+    <div id="crosshair" style="--spread: 7px">
+      <span class="ch-line top"></span>
+      <span class="ch-line bottom"></span>
+      <span class="ch-line left"></span>
+      <span class="ch-line right"></span>
+      <div id="hitmarker" class="hitmarker">
+        <span class="hm-l1"></span>
+        <span class="hm-l2"></span>
+      </div>
+    </div>
+
+    <!-- Active QR Scan Frame Indicator -->
+    <div id="qr-scan-reticle" class="hidden">
+      <div class="qr-scan-box">
+        <div class="qr-scan-line"></div>
+        <span>סורק קוד בונוס...</span>
+      </div>
+    </div>
+
+    <!-- Damage Boost Badge -->
+    <div id="boost-badge" class="hidden">בוסט נזק ×1.5 (<span id="boost-sec">15</span>s)</div>
+
+    <!-- Toast Notification -->
+    <div id="hud-toast" class="hidden"></div>
+
+    <!-- Damage Red Flash -->
+    <div id="damage-flash"></div>
+
+    <!-- Bottom-Left Utility Controls -->
+    <div class="hud-bl">
+      <button id="btn-qr-scan" class="hud-circle sm" title="סריקת קוד QR לבונוס">
+        <svg viewBox="0 0 24 24"><path d="M3 3h7v7H3V3zm2 2v3h3V5H5zm9-2h7v7h-7V3zm2 2v3h3V5h-3zM3 14h7v7H3v-7zm2 2v3h3v-3H5zm11 0h2v2h-2v-2zm-2 2h2v3h-2v-3zm4 0h3v3h-3v-3zm0-4h3v2h-3v-2z" fill="currentColor"/></svg>
+        <span>QR</span>
+      </button>
+      <button id="btn-recenter" class="hud-circle sm" title="איפוס כיוון">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="12" y1="2" x2="12" y2="6" stroke="currentColor" stroke-width="1.8"/><line x1="12" y1="18" x2="12" y2="22" stroke="currentColor" stroke-width="1.8"/><line x1="2" y1="12" x2="6" y2="12" stroke="currentColor" stroke-width="1.8"/><line x1="18" y1="12" x2="22" y2="12" stroke="currentColor" stroke-width="1.8"/></svg>
+        <span>מרכז</span>
+      </button>
+      <!-- Optional Aim Pad ONLY visible in no-camera demo mode -->
+      <div id="demo-aim-pad" class="demo-pad hidden" aria-label="כיוון במצב הדגמה">
+        <button data-aim="up">▲</button>
+        <div class="pad-mid">
+          <button data-aim="left">◀</button>
+          <button data-aim="right">▶</button>
+        </div>
+        <button data-aim="down">▼</button>
+      </div>
+    </div>
+
+    <!-- Bottom-Right Combat Controls -->
+    <div class="hud-br">
+      <div class="br-secondary">
+        <button id="btn-ads" class="hud-circle sm" title="כוונת / זום">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="12" r="2" fill="currentColor"/><line x1="12" y1="2" x2="12" y2="7" stroke="currentColor" stroke-width="1.7"/><line x1="12" y1="17" x2="12" y2="22" stroke="currentColor" stroke-width="1.7"/><line x1="2" y1="12" x2="7" y2="12" stroke="currentColor" stroke-width="1.7"/><line x1="17" y1="12" x2="22" y2="12" stroke="currentColor" stroke-width="1.7"/></svg>
+          <span>כוונת</span>
+        </button>
+        <button id="btn-reload" class="hud-circle sm" title="טעינת מחסנית">
+          <svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.75 10h-2.1A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z" fill="currentColor"/></svg>
+          <span>טעינה</span>
+        </button>
+        <button id="btn-weapon" class="hud-circle sm" title="החלפת נשק">
+          <svg viewBox="0 0 24 24"><path d="M4 9h13l3 2-3 2H9l-1 4H5l1-4H4V9z" fill="currentColor"/></svg>
+          <span id="btn-weapon-lbl">M4</span>
+        </button>
+      </div>
+      <button id="btn-fire" class="hud-circle fire" title="ירי">
+        <svg viewBox="0 0 36 36"><circle cx="18" cy="18" r="11" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="18" cy="18" r="3.5" fill="currentColor"/><line x1="18" y1="3" x2="18" y2="10" stroke="currentColor" stroke-width="2"/><line x1="18" y1="26" x2="18" y2="33" stroke="currentColor" stroke-width="2"/><line x1="3" y1="18" x2="10" y2="18" stroke="currentColor" stroke-width="2"/><line x1="26" y1="18" x2="33" y2="18" stroke="currentColor" stroke-width="2"/></svg>
+        <span>ירי</span>
+      </button>
+    </div>
+
+    <!-- Respawn 5-Second Countdown Overlay -->
+    <div id="respawn-overlay" class="overlay-card hidden">
+      <div class="overlay-inner">
+        <h2>חוסלת!</h2>
+        <p id="respawn-killer">חוזר לקרב בעוד</p>
+        <div id="respawn-count" class="big-count mono">5</div>
+      </div>
+    </div>
+
+    <!-- Scoreboard Modal -->
+    <div id="scoreboard-modal" class="overlay-card hidden">
+      <div class="overlay-inner wide">
+        <div class="modal-head">
+          <h3>לוח תוצאות</h3>
+          <button id="btn-close-sb" class="btn-ghost">סגור</button>
+        </div>
+        <table class="sb-table">
+          <thead>
+            <tr><th>שחקן</th><th>חולצה</th><th>הריגות</th><th>מיתות</th><th>רצף</th></tr>
+          </thead>
+          <tbody id="sb-body"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Round End Winner Overlay -->
+    <div id="round-end-overlay" class="overlay-card hidden">
+      <div class="overlay-inner wide">
+        <h2>סיום סיבוב!</h2>
+        <p id="winner-text" class="winner-line"></p>
+        <table class="sb-table">
+          <thead>
+            <tr><th>שחקן</th><th>חולצה</th><th>הריגות</th><th>מיתות</th><th>רצף</th></tr>
+          </thead>
+          <tbody id="end-sb-body"></tbody>
+        </table>
+        <div class="end-actions">
+          <button id="btn-rematch" class="btn-primary">סיבוב חדש</button>
+          <button id="btn-back-menu" class="btn-ghost">חזרה לתפריט</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Menu / Lobby Screen (Landscape-optimized 2-column layout) -->
+  <main id="menu-screen" class="menu-screen">
+    <div class="menu-shell">
+      <div class="menu-brand">
+        <div class="brand-title">
+          <span class="brand-dot"></span>
+          <h1>AR COMBAT</h1>
+          <span class="brand-sub">קרב מצלמה ביתי</span>
+        </div>
+        <button id="btn-open-qr" class="btn-outline sm">הדפסת קודים לבית (QR)</button>
+      </div>
+
+      <div class="menu-grid">
+        <!-- Setup Column -->
+        <section class="menu-card">
+          <div class="field-row">
+            <label for="inp-name">שם שחקן</label>
+            <input id="inp-name" type="text" value="שחקן 1" maxlength="14" />
+          </div>
+
+          <div class="field-row">
+            <label>מצב משחק</label>
+            <div class="seg-group" id="mode-group">
+              <button type="button" class="seg active" data-mode="pvp">קרב PvP (AI)</button>
+              <button type="button" class="seg" data-mode="coop">שיתופי (רחפנים)</button>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label>זמן סיבוב</label>
+            <div class="seg-group" id="dur-group">
+              <button type="button" class="seg" data-dur="3">3 דק׳</button>
+              <button type="button" class="seg active" data-dur="5">5 דק׳</button>
+              <button type="button" class="seg" data-dur="10">10 דק׳</button>
+            </div>
+          </div>
+
+          <div class="field-row" id="shirt-row">
+            <label>צבע חולצה (3+ שחקנים)</label>
+            <div class="shirt-swatches" id="shirt-swatches"></div>
+          </div>
+
+          <label class="toggle-row">
+            <input type="checkbox" id="chk-demo" />
+            <span>מצב הדגמה (ללא מצלמה)</span>
+          </label>
+        </section>
+
+        <!-- Actions / Room Lobby Column -->
+        <section class="menu-card actions-card">
+          <div id="lobby-idle">
+            <button id="btn-solo" class="btn-primary full">התחל אימון סולו</button>
+            <div class="divider"><span>רב-משתתפים (קוד חדר)</span></div>
+            <button id="btn-create-room" class="btn-outline full">צור חדר חדש</button>
+            <div class="join-row">
+              <input id="inp-room-code" type="text" inputmode="numeric" maxlength="4" placeholder="קוד 4 ספרות" class="mono" />
+              <button id="btn-join-room" class="btn-outline">הצטרף</button>
+            </div>
+            <div id="menu-err" class="menu-err hidden"></div>
+          </div>
+
+          <div id="lobby-room" class="hidden">
+            <div class="room-header">
+              <span>קוד חדר:</span>
+              <strong id="lobby-code" class="mono room-code-big">----</strong>
+              <button id="btn-leave-room" class="btn-ghost sm">עזוב</button>
+            </div>
+            <div id="lobby-players" class="lobby-players"></div>
+            <button id="btn-start-match" class="btn-primary full">התחל משחק לכולם</button>
+            <div id="lobby-wait-msg" class="wait-msg hidden">ממתין שמארח החדר יתחיל את המשחק...</div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <!-- Printable QR Codes Modal -->
+  <div id="qr-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-head no-print">
+        <h2>הדפסת קודי בונוס לבית</h2>
+        <div class="modal-head-btns">
+          <button id="btn-print-qr" class="btn-primary sm">הדפס קודים</button>
+          <button id="btn-close-qr" class="btn-ghost sm">סגור</button>
+        </div>
+      </div>
+      <p class="qr-hint no-print">הדפיסו ותלו בחדרים בבית — בזמן המשחק לוחצים על כפתור ה-QR ומכוונים את המצלמה לאיסוף בונוס (קולדאון 30 שניות לכל קוד).</p>
+      <div id="qr-grid" class="qr-grid"></div>
+    </div>
+  </div>
+
+  <!-- Portrait Orientation Prompt -->
+  <div id="rotate-overlay" class="rotate-overlay hidden">
+    <div class="rotate-box">
+      <div class="rotate-icon">📱↻</div>
+      <h2>סובב את הטלפון לרוחב</h2>
+      <p>המשחק מותאם לתצוגה רוחבית מלאה.</p>
+      <button id="btn-dismiss-rotate" class="btn-outline sm">המשך בכל זאת</button>
+    </div>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
