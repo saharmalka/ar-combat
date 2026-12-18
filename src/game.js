@@ -7,7 +7,9 @@ import { Scene3D } from './scene3d.js';
 import { CameraFeed } from './camera.js';
 import { PersonDetector } from './aiDetector.js';
 import { QRBonusScanner } from './qrScanner.js';
-import { InputController } from './input.js';
+import { InputController, needsMotionPermission } from './input.js';
+
+export const APP_VERSION = 'v0.1.1';
 import { NetManager } from './net.js';
 import { renderPrintableQRCodes } from './qrModal.js';
 
@@ -131,6 +133,7 @@ export class ARCombatGame {
 
     // Menu Actions
     $('btn-solo').onclick = () => {
+      this._requestMotionFromGesture();
       sound.unlock();
       this.isMultiplayer = false;
       this.net.disconnect();
@@ -138,6 +141,7 @@ export class ARCombatGame {
     };
 
     $('btn-create-room').onclick = async () => {
+      this._requestMotionFromGesture();
       sound.unlock();
       this._setMenuError('');
       try {
@@ -153,6 +157,7 @@ export class ARCombatGame {
     };
 
     $('btn-join-room').onclick = async () => {
+      this._requestMotionFromGesture();
       sound.unlock();
       this._setMenuError('');
       const code = $('inp-room-code').value.trim();
@@ -181,6 +186,7 @@ export class ARCombatGame {
     };
 
     $('btn-start-match').onclick = () => {
+      this._requestMotionFromGesture();
       sound.unlock();
       if (this.net.role === 'host') {
         const durSec = this.roundMinutes * 60;
@@ -215,6 +221,14 @@ export class ARCombatGame {
     $('btn-weapon').onclick = () => { sound.unlock(); this.cycleWeapon(); };
     $('btn-ads').onclick = () => { sound.unlock(); this.toggleADS(); };
     $('btn-recenter').onclick = () => { this.input.recenter(); this._toast('הכיוון אופס למרכז'); };
+    $('btn-enable-gyro').onclick = () => {
+      // Must be synchronous inside the tap for iOS Safari
+      this._requestMotionFromGesture();
+      sound.unlock();
+      this.input.recenter();
+      this._gyroBannerDismissed = false;
+      setTimeout(() => this._updateGyroUi(true), 600);
+    };
 
     $('btn-qr-scan').onclick = () => {
       this.qrActiveScan = !this.qrActiveScan;
@@ -230,6 +244,7 @@ export class ARCombatGame {
     $('btn-exit').onclick = () => this.exitToMenu();
 
     $('btn-rematch').onclick = () => {
+      this._requestMotionFromGesture();
       $('round-end-overlay').classList.add('hidden');
       if (this.isMultiplayer && this.net.role === 'host') {
         const durSec = this.roundMinutes * 60;
@@ -375,8 +390,11 @@ export class ARCombatGame {
     const durSec = overrideDurSec || this.roundMinutes * 60;
     this.roundEndAt = Date.now() + durSec * 1000;
 
-    // Request iOS gyro permission & rear camera
-    this.input.requestGyroPermission().catch(() => {});
+    // Motion permission is requested synchronously in the button handlers (iOS user-gesture rule).
+    // Fallback for starts without a gesture (e.g. guest started by host): try here; the HUD banner lets the user tap to enable.
+    if (!needsMotionPermission()) this.input.requestGyroPermission().catch(() => {});
+    this._matchStartedAt = performance.now();
+    this._gyroBannerDismissed = false;
     const camOk = await this.cameraFeed.start(this.forceDemo);
     this.inDemoMode = !camOk;
     this.scene3d.setDemoMode(this.inDemoMode);
@@ -408,6 +426,46 @@ export class ARCombatGame {
     }
   }
 
+  _requestMotionFromGesture() {
+    try { this.input.requestGyroPermission().catch(() => {}); } catch {}
+  }
+
+  _updateGyroUi(force) {
+    const now = performance.now();
+    if (!force && this._lastGyroUi && now - this._lastGyroUi < 300) return;
+    this._lastGyroUi = now;
+    const inp = this.input;
+    const banner = $('btn-enable-gyro');
+    const status = $('gyro-status');
+    const isTouch = (navigator.maxTouchPoints || 0) > 0 || 'ontouchstart' in window;
+    const recent = inp.gyroActive && now - inp.lastOrientationAt < 1500;
+    const fallback = inp.motionFallbackActive;
+    const elapsed = now - (this._matchStartedAt || now);
+    let showBanner = false;
+    let sub = 'כדי שהרחפנים יישארו במקום בחדר כשמסובבים את הטלפון';
+    if (this.state === 'playing' && !recent && !fallback) {
+      if (inp.permissionDenied) {
+        showBanner = true;
+        sub = 'הגישה לחיישנים נדחתה — אפשר גם לכוון בגרירת האצבע על המסך';
+      } else if (needsMotionPermission() && elapsed > 400) {
+        showBanner = true;
+      } else if (isTouch && elapsed > 1500) {
+        showBanner = true;
+      }
+    }
+    banner.classList.toggle('hidden', !showBanner);
+    if (showBanner) $('gyro-banner-sub').textContent = sub;
+
+    if (this.state === 'playing' && this.mode === 'coop') {
+      status.classList.remove('hidden');
+      if (recent) { status.classList.remove('warn'); $('gyro-status-text').textContent = 'ג׳ירוסקופ פעיל'; }
+      else if (fallback) { status.classList.remove('warn'); $('gyro-status-text').textContent = 'חיישני תנועה (גיבוי)'; }
+      else { status.classList.add('warn'); $('gyro-status-text').textContent = 'ג׳ירוסקופ כבוי • גרור לכיוון'; }
+    } else {
+      status.classList.add('hidden');
+    }
+  }
+
   exitToMenu() {
     this.state = 'menu';
     this.firing = false;
@@ -417,6 +475,8 @@ export class ARCombatGame {
     this.scene3d.clearEnemies();
     $('sniper-scope').classList.add('hidden');
     $('hud').classList.add('hidden');
+    $('btn-enable-gyro').classList.add('hidden');
+    $('gyro-status').classList.add('hidden');
     $('menu-screen').classList.remove('hidden');
     $('round-end-overlay').classList.add('hidden');
     $('respawn-overlay').classList.add('hidden');
@@ -977,13 +1037,14 @@ export class ARCombatGame {
 
     if (this.state === 'playing') {
       // Demo pad look
-      if (this.demoPadDir === 'left') this.input.yaw += 1.6 * dt;
-      else if (this.demoPadDir === 'right') this.input.yaw -= 1.6 * dt;
-      else if (this.demoPadDir === 'up') this.input.pitch = Math.min(1.1, this.input.pitch + 1.2 * dt);
-      else if (this.demoPadDir === 'down') this.input.pitch = Math.max(-1.1, this.input.pitch - 1.2 * dt);
+      if (this.demoPadDir === 'left') this.input.addManual(1.6 * dt, 0);
+      else if (this.demoPadDir === 'right') this.input.addManual(-1.6 * dt, 0);
+      else if (this.demoPadDir === 'up') this.input.addManual(0, 1.2 * dt);
+      else if (this.demoPadDir === 'down') this.input.addManual(0, -1.2 * dt);
 
       this.input.update(dt);
       this.scene3d.setCameraOrientation(this.input.yaw, this.input.pitch);
+      this._updateGyroUi(false);
       this.scene3d.weapons.setSway(this.input.swayX, this.input.swayY);
 
       // Full-auto continuous firing

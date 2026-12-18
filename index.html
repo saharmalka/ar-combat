@@ -112,6 +112,13 @@
     <!-- Toast Notification -->
     <div id="hud-toast" class="hidden"></div>
 
+    <!-- Gyro enable banner (shown if motion sensors are not delivering data) -->
+    <button id="btn-enable-gyro" class="gyro-banner hidden" type="button">
+      <span class="gyro-banner-title">הפעל ג׳ירוסקופ (חיישני תנועה)</span>
+      <span id="gyro-banner-sub" class="gyro-banner-sub">כדי שהרחפנים יישארו במקום בחדר כשמסובבים את הטלפון</span>
+    </button>
+    <div id="gyro-status" class="gyro-status hidden"><i class="dot"></i><span id="gyro-status-text">ג׳ירוסקופ</span></div>
+
     <!-- Damage Red Flash -->
     <div id="damage-flash"></div>
 
@@ -210,6 +217,7 @@
           <span class="brand-dot"></span>
           <h1>AR COMBAT</h1>
           <span class="brand-sub">קרב מצלמה ביתי</span>
+          <span id="app-version" class="brand-ver">v0.1.1</span>
         </div>
         <button id="btn-open-qr" class="btn-outline sm">הדפסת קודים לבית (QR)</button>
       </div>

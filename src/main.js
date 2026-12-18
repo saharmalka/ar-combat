@@ -1,5 +1,6 @@
 import './style.css';
-import { ARCombatGame } from './game.js';
+import { ARCombatGame, APP_VERSION } from './game.js';
+console.log('[AR Combat] ' + APP_VERSION);
 
 const game = new ARCombatGame();
 window.__game = game;
