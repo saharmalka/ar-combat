@@ -14,8 +14,11 @@
   <!-- Live Rear Camera Feed -->
   <video id="cam-video" playsinline autoplay muted></video>
 
-  <!-- 3D Transparent WebGL Layer (Weapons + Co-op Enemies + Demo Corridor) -->
+  <!-- 3D Transparent WebGL Layer (PBR Weapons + Floating Pickups + Co-op Enemies + Tracers) -->
   <canvas id="gl-canvas"></canvas>
+
+  <!-- Subtle Optical Lens Flare (blooms when aiming upward toward light) -->
+  <div id="lens-flare" aria-hidden="true"></div>
 
   <!-- Sniper 2.5x Mil-Dot Scope Overlay -->
   <div id="sniper-scope" class="hidden" aria-hidden="true">
@@ -30,7 +33,6 @@
       <circle cx="500" cy="250" r="195" fill="none" stroke="rgba(255,255,255,0.45)" stroke-width="2" />
       <line x1="305" y1="250" x2="695" y2="250" stroke="rgba(255,255,255,0.85)" stroke-width="1.2" />
       <line x1="500" y1="55" x2="500" y2="445" stroke="rgba(255,255,255,0.85)" stroke-width="1.2" />
-      <!-- Mil-dots -->
       <circle cx="440" cy="250" r="2.6" fill="#fff" />
       <circle cx="470" cy="250" r="2.6" fill="#fff" />
       <circle cx="530" cy="250" r="2.6" fill="#fff" />
@@ -71,7 +73,7 @@
 
       <div class="hud-group hud-ammo-actions">
         <div class="ammo-box">
-          <span id="weapon-name" class="wpn-name">M4A1</span>
+          <span id="weapon-name" class="wpn-name">SCAR-L</span>
           <span class="ammo-nums mono"><b id="ammo-mag">30</b><span class="ammo-sep">/</span><span id="ammo-res">120</span></span>
         </div>
         <button id="btn-scoreboard" class="hud-mini-btn" title="לוח תוצאות">לוח</button>
@@ -79,35 +81,41 @@
       </div>
     </header>
 
-    <!-- AI Target Lock Bracket (over detected person in crosshair) -->
+    <!-- AI Target Lock Bracket + Floating Red HP Bar over detected PvP person -->
     <div id="ai-target-box" class="hidden">
+      <div class="pvp-hp-wrap">
+        <span id="ai-target-lbl" class="ai-target-lbl">מטרה</span>
+        <div class="pvp-hp-track"><div id="pvp-hp-fill" class="pvp-hp-fill" style="width:100%"></div></div>
+      </div>
       <span class="corner tl"></span><span class="corner tr"></span>
       <span class="corner bl"></span><span class="corner br"></span>
-      <span id="ai-target-lbl" class="ai-target-lbl">מטרה</span>
     </div>
 
-    <!-- Center 4-Line Minimalist FPS Crosshair -->
+    <!-- Floating Damage Numbers Container -->
+    <div id="dmg-popups" aria-hidden="true"></div>
+
+    <!-- Center 4-Line Minimalist FPS Crosshair + Hitmarker + Aim-to-Pick-Up Ring -->
     <div id="crosshair" style="--spread: 7px">
       <span class="ch-line top"></span>
       <span class="ch-line bottom"></span>
       <span class="ch-line left"></span>
       <span class="ch-line right"></span>
-      <div id="hitmarker" class="hitmarker">
-        <span class="hm-l1"></span>
-        <span class="hm-l2"></span>
-      </div>
     </div>
 
-    <!-- Active QR Scan Frame Indicator -->
-    <div id="qr-scan-reticle" class="hidden">
-      <div class="qr-scan-box">
-        <div class="qr-scan-line"></div>
-        <span>סורק קוד בונוס...</span>
-      </div>
+    <!-- Independent Hitmarker (stays visible even in 3D Holo ADS & Sniper Scope) -->
+    <div id="hitmarker" class="hitmarker">
+      <span class="hm-l1"></span>
+      <span class="hm-l2"></span>
     </div>
 
-    <!-- Damage Boost Badge -->
-    <div id="boost-badge" class="hidden">בוסט נזק ×1.5 (<span id="boost-sec">15</span>s)</div>
+    <!-- Aim-to-Pick-Up Circular Progress Ring -->
+    <div id="pickup-ring" class="pickup-ring hidden" aria-hidden="true">
+      <svg viewBox="0 0 64 64">
+        <circle class="pr-bg" cx="32" cy="32" r="26" />
+        <circle id="pr-arc" class="pr-arc" cx="32" cy="32" r="26" stroke-dasharray="163.36" stroke-dashoffset="163.36" />
+      </svg>
+      <span id="pickup-ring-lbl" class="pickup-ring-lbl">איסוף...</span>
+    </div>
 
     <!-- Toast Notification -->
     <div id="hud-toast" class="hidden"></div>
@@ -115,7 +123,7 @@
     <!-- Gyro enable banner (shown if motion sensors are not delivering data) -->
     <button id="btn-enable-gyro" class="gyro-banner hidden" type="button">
       <span class="gyro-banner-title">הפעל ג׳ירוסקופ (חיישני תנועה)</span>
-      <span id="gyro-banner-sub" class="gyro-banner-sub">כדי שהרחפנים יישארו במקום בחדר כשמסובבים את הטלפון</span>
+      <span id="gyro-banner-sub" class="gyro-banner-sub">כדי שהרחפנים והנשקים יישארו במקום בחדר כשמסובבים את הטלפון</span>
     </button>
     <div id="gyro-status" class="gyro-status hidden"><i class="dot"></i><span id="gyro-status-text">ג׳ירוסקופ</span></div>
 
@@ -124,10 +132,6 @@
 
     <!-- Bottom-Left Utility Controls -->
     <div class="hud-bl">
-      <button id="btn-qr-scan" class="hud-circle sm" title="סריקת קוד QR לבונוס">
-        <svg viewBox="0 0 24 24"><path d="M3 3h7v7H3V3zm2 2v3h3V5H5zm9-2h7v7h-7V3zm2 2v3h3V5h-3zM3 14h7v7H3v-7zm2 2v3h3v-3H5zm11 0h2v2h-2v-2zm-2 2h2v3h-2v-3zm4 0h3v3h-3v-3zm0-4h3v2h-3v-2z" fill="currentColor"/></svg>
-        <span>QR</span>
-      </button>
       <button id="btn-recenter" class="hud-circle sm" title="איפוס כיוון">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="12" y1="2" x2="12" y2="6" stroke="currentColor" stroke-width="1.8"/><line x1="12" y1="18" x2="12" y2="22" stroke="currentColor" stroke-width="1.8"/><line x1="2" y1="12" x2="6" y2="12" stroke="currentColor" stroke-width="1.8"/><line x1="18" y1="12" x2="22" y2="12" stroke="currentColor" stroke-width="1.8"/></svg>
         <span>מרכז</span>
@@ -156,7 +160,7 @@
         </button>
         <button id="btn-weapon" class="hud-circle sm" title="החלפת נשק">
           <svg viewBox="0 0 24 24"><path d="M4 9h13l3 2-3 2H9l-1 4H5l1-4H4V9z" fill="currentColor"/></svg>
-          <span id="btn-weapon-lbl">M4</span>
+          <span id="btn-weapon-lbl">SCAR</span>
         </button>
       </div>
       <button id="btn-fire" class="hud-circle fire" title="ירי">
@@ -217,9 +221,9 @@
           <span class="brand-dot"></span>
           <h1>AR COMBAT</h1>
           <span class="brand-sub">קרב מצלמה ביתי</span>
-          <span id="app-version" class="brand-ver">v0.1.1</span>
+          <span id="app-version" class="brand-ver">v0.2.0</span>
         </div>
-        <button id="btn-open-qr" class="btn-outline sm">הדפסת קודים לבית (QR)</button>
+        <span class="brand-tip">כוונו לנשקים ותחמושת מרחפים בחדר לאיסוף אוטומטי</span>
       </div>
 
       <div class="menu-grid">
@@ -285,21 +289,6 @@
       </div>
     </div>
   </main>
-
-  <!-- Printable QR Codes Modal -->
-  <div id="qr-modal" class="modal hidden" role="dialog" aria-modal="true">
-    <div class="modal-box">
-      <div class="modal-head no-print">
-        <h2>הדפסת קודי בונוס לבית</h2>
-        <div class="modal-head-btns">
-          <button id="btn-print-qr" class="btn-primary sm">הדפס קודים</button>
-          <button id="btn-close-qr" class="btn-ghost sm">סגור</button>
-        </div>
-      </div>
-      <p class="qr-hint no-print">הדפיסו ותלו בחדרים בבית — בזמן המשחק לוחצים על כפתור ה-QR ומכוונים את המצלמה לאיסוף בונוס (קולדאון 30 שניות לכל קוד).</p>
-      <div id="qr-grid" class="qr-grid"></div>
-    </div>
-  </div>
 
   <!-- Portrait Orientation Prompt -->
   <div id="rotate-overlay" class="rotate-overlay hidden">

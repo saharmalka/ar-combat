@@ -1,5 +1,8 @@
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { WeaponRig } from './weapons3d.js';
+import { PickupManager } from './pickups3d.js';
+import { createWeaponMaterials } from './pbrTextures.js';
 import { BASE_FOV } from './config.js';
 
 function makeGridTexture(bg, line, accent) {
@@ -19,6 +22,7 @@ function makeGridTexture(bg, line, accent) {
   ctx.lineWidth = 1;
   ctx.strokeRect(4, 4, 248, 248);
   const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   return tex;
@@ -27,22 +31,21 @@ function makeGridTexture(bg, line, accent) {
 function buildDemoCorridor() {
   const group = new THREE.Group();
 
-  const floorTex = makeGridTexture('#181d25', '#252d3a', '#2e3847');
+  const floorTex = makeGridTexture('#1a202a', '#283140', '#354155');
   floorTex.repeat.set(14, 14);
-  const wallTex = makeGridTexture('#1f2530', '#2b3342', '#384357');
+  const wallTex = makeGridTexture('#232a36', '#313a4b', '#3f4b61');
   wallTex.repeat.set(10, 3);
 
-  const floorMat = new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.75, metalness: 0.25 });
-  const wallMat = new THREE.MeshStandardMaterial({ map: wallTex, roughness: 0.8, metalness: 0.15 });
+  const floorMat = new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.65, metalness: 0.3 });
+  const wallMat = new THREE.MeshStandardMaterial({ map: wallTex, roughness: 0.72, metalness: 0.2 });
   const ceilMat = new THREE.MeshStandardMaterial({ color: 0x13171e, roughness: 0.9 });
-  const crateMat = new THREE.MeshStandardMaterial({ color: 0x2c3440, roughness: 0.65, metalness: 0.35 });
-  const stripMat = new THREE.MeshBasicMaterial({ color: 0xbcd8ff });
-  const orangeStrip = new THREE.MeshBasicMaterial({ color: 0xff8f2b });
+  const crateMat = new THREE.MeshStandardMaterial({ color: 0x313a48, roughness: 0.55, metalness: 0.45 });
+  const stripMat = new THREE.MeshBasicMaterial({ color: 0xcce2ff });
+  const orangeStrip = new THREE.MeshBasicMaterial({ color: 0xff9838 });
 
   const R = 22;
   const H = 6.2;
 
-  // Floor & ceiling
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(R * 2, R * 2), floorMat);
   floor.rotation.x = -Math.PI / 2;
   floor.position.y = -1.65;
@@ -53,7 +56,6 @@ function buildDemoCorridor() {
   ceil.position.y = H - 1.65;
   group.add(ceil);
 
-  // 4 outer arena walls
   const wallGeo = new THREE.PlaneGeometry(R * 2, H);
   const walls = [
     [0, H / 2 - 1.65, -R, 0],
@@ -68,7 +70,6 @@ function buildDemoCorridor() {
     group.add(w);
   }
 
-  // Overhead tactical LED light strips + pillars around the room
   for (let i = -3; i <= 3; i++) {
     const strip = new THREE.Mesh(new THREE.BoxGeometry(5.5, 0.08, 0.25), stripMat);
     strip.position.set(0, H - 1.72, i * 6);
@@ -88,7 +89,6 @@ function buildDemoCorridor() {
     group.add(band);
   }
 
-  // Tactical cover barriers & crates
   const barriers = [
     [-3.6, -1.0, -7.5, 2.2, 1.3, 0.9],
     [4.0, -1.0, -9.0, 2.4, 1.3, 0.9],
@@ -108,93 +108,91 @@ function buildDemoCorridor() {
 
 function buildEnemyMesh(type) {
   const g = new THREE.Group();
-  const bodyMat = new THREE.MeshStandardMaterial({
-    color: type === 'bot' ? 0x2a313c : 0x222832,
-    metalness: 0.72,
-    roughness: 0.32
-  });
+  const mats = createWeaponMaterials();
+  const bodyMat = mats.gunmetal.clone();
   const accentMat = new THREE.MeshStandardMaterial({
     color: type === 'bot' ? 0xd84315 : 0xef5350,
     emissive: type === 'bot' ? 0x601400 : 0x801010,
-    emissiveIntensity: 0.8,
+    emissiveIntensity: 0.9,
+    metalness: 0.5,
     roughness: 0.3
   });
   const eyeMat = new THREE.MeshBasicMaterial({ color: 0xff2b2b });
-  const rotorMat = new THREE.MeshBasicMaterial({ color: 0x90a4ae, transparent: true, opacity: 0.65, side: THREE.DoubleSide });
+  const rotorMat = new THREE.MeshBasicMaterial({ color: 0xb0bec5, transparent: true, opacity: 0.65, side: THREE.DoubleSide });
 
   const rotors = [];
   if (type === 'drone') {
-    // Tactical quad-drone
-    const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.42, 1), bodyMat);
-    core.scale.set(1.25, 0.65, 1.1);
+    const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.44, 1), bodyMat);
+    core.scale.set(1.25, 0.68, 1.12);
     g.add(core);
 
-    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.16, 12, 12), eyeMat);
-    eye.position.set(0, -0.02, 0.36);
+    const armorCap = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.14, 0.52), mats.tanDark);
+    armorCap.position.set(0, 0.24, 0);
+    g.add(armorCap);
+
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.16, 14, 14), eyeMat);
+    eye.position.set(0, -0.02, 0.38);
     g.add(eye);
 
-    const armOffsets = [[-0.62, 0.14, -0.45], [0.62, 0.14, -0.45], [-0.62, 0.14, 0.45], [0.62, 0.14, 0.45]];
+    const armOffsets = [[-0.64, 0.14, -0.46], [0.64, 0.14, -0.46], [-0.64, 0.14, 0.46], [0.64, 0.14, 0.46]];
     for (const [ax, ay, az] of armOffsets) {
-      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.08, 0.1), bodyMat);
+      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.08, 0.1), mats.steel);
       arm.position.set(ax * 0.55, ay * 0.7, az * 0.55);
       arm.lookAt(ax, ay, az);
       g.add(arm);
 
-      const pod = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.14, 8), accentMat);
+      const pod = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.15, 10), accentMat);
       pod.position.set(ax, ay, az);
       g.add(pod);
 
-      const blade = new THREE.Mesh(new THREE.RingGeometry(0.06, 0.34, 12), rotorMat);
+      const blade = new THREE.Mesh(new THREE.RingGeometry(0.06, 0.35, 14), rotorMat);
       blade.rotation.x = Math.PI / 2;
       blade.position.set(ax, ay + 0.09, az);
       g.add(blade);
       rotors.push(blade);
     }
   } else {
-    // Armored Hover-Bot
-    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.85, 1.05, 0.55), bodyMat);
+    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.86, 1.06, 0.56), bodyMat);
     g.add(torso);
-    const chest = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.38, 0.6), accentMat);
+    const chest = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.38, 0.62), accentMat);
     chest.position.set(0, 0.1, 0);
     g.add(chest);
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.32, 0.42), bodyMat);
-    head.position.set(0, 0.72, 0);
+    const head = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.34, 0.44), mats.steel);
+    head.position.set(0, 0.73, 0);
     g.add(head);
-    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.1, 0.44), eyeMat);
-    visor.position.set(0, 0.74, 0.02);
+    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.1, 0.46), eyeMat);
+    visor.position.set(0, 0.75, 0.02);
     g.add(visor);
-    // Shoulder pods
-    const leftPod = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.55, 10), bodyMat);
+    const leftPod = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.56, 12), mats.tanDark);
     leftPod.rotation.x = Math.PI / 2;
-    leftPod.position.set(-0.6, 0.25, 0.1);
+    leftPod.position.set(-0.62, 0.25, 0.1);
     g.add(leftPod);
     const rightPod = leftPod.clone();
-    rightPod.position.x = 0.6;
+    rightPod.position.x = 0.62;
     g.add(rightPod);
   }
 
-  // Telegraph attack laser beam (hidden until locking on)
   const laserGeo = new THREE.BufferGeometry().setFromPoints([
     new THREE.Vector3(0, 0, 0),
     new THREE.Vector3(0, 0, 1)
   ]);
-  const laserMat = new THREE.LineBasicMaterial({ color: 0xff2222, transparent: true, opacity: 0.85 });
+  const laserMat = new THREE.LineBasicMaterial({ color: 0xff2222, transparent: true, opacity: 0.9 });
   const laser = new THREE.Line(laserGeo, laserMat);
   laser.visible = false;
 
-  // Floating HP bar above enemy
+  // Crisp floating red HP bar above enemy
   const hpBg = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.9, 0.09),
-    new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.6, side: THREE.DoubleSide })
+    new THREE.PlaneGeometry(0.96, 0.11),
+    new THREE.MeshBasicMaterial({ color: 0x0a0d12, transparent: true, opacity: 0.78, side: THREE.DoubleSide })
   );
-  hpBg.position.set(0, type === 'bot' ? 1.15 : 0.62, 0);
+  hpBg.position.set(0, type === 'bot' ? 1.18 : 0.66, 0);
   g.add(hpBg);
 
   const hpFill = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.86, 0.06),
-    new THREE.MeshBasicMaterial({ color: 0xff4444, side: THREE.DoubleSide })
+    new THREE.PlaneGeometry(0.90, 0.075),
+    new THREE.MeshBasicMaterial({ color: 0xff3b30, side: THREE.DoubleSide })
   );
-  hpFill.position.set(0, type === 'bot' ? 1.15 : 0.62, 0.01);
+  hpFill.position.set(0, type === 'bot' ? 1.18 : 0.66, 0.01);
   g.add(hpFill);
 
   return { group: g, rotors, laser, hpFill, bodyMat };
@@ -207,38 +205,52 @@ export class Scene3D {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.setClearColor(0x000000, 0);
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.15;
+    this.renderer.toneMappingExposure = 1.18;
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(BASE_FOV, window.innerWidth / window.innerHeight, 0.05, 80);
+
+    // Realistic PBR environment reflections (RoomEnvironment via PMREMGenerator)
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environment = this.envTex;
+    this.scene.environmentIntensity = 1.15;
+    pmrem.dispose();
+
+    this.camera = new THREE.PerspectiveCamera(BASE_FOV, window.innerWidth / window.innerHeight, 0.04, 80);
     this.camera.rotation.order = 'YXZ';
     this.scene.add(this.camera);
 
-    // Tactical lighting
-    const hemi = new THREE.HemisphereLight(0xdce8ff, 0x2a303a, 1.35);
+    // Dynamic key & rim tactical lights
+    const hemi = new THREE.HemisphereLight(0xe6f0ff, 0x2c3340, 1.0);
     this.scene.add(hemi);
-    const key = new THREE.DirectionalLight(0xffffff, 1.25);
-    key.position.set(4, 9, 5);
+    const key = new THREE.DirectionalLight(0xfff5e4, 1.4);
+    key.position.set(5, 10, 6);
     this.scene.add(key);
-    const rim = new THREE.DirectionalLight(0x88b4ff, 0.55);
-    rim.position.set(-5, 3, -6);
+    const rim = new THREE.DirectionalLight(0x7cb8ff, 0.7);
+    rim.position.set(-6, 4, -7);
     this.scene.add(rim);
 
-    // Demo indoor corridor fallback (visible only when camera is off/unavailable)
     this.demoRoom = buildDemoCorridor();
     this.demoRoom.visible = false;
     this.scene.add(this.demoRoom);
 
-    // First-person 3D weapon rig
+    // First-person 3D weapon rig (child of camera)
     this.weapons = new WeaponRig(this.camera);
 
-    // Co-op virtual enemies & explosion particles
+    // World-anchored 3D floating pickups (child of scene — gyro world space!)
+    this.pickups = new PickupManager(this.scene);
+
+    // Co-op virtual enemies, tracers & sparks (world space)
     this.enemyRoot = new THREE.Group();
     this.scene.add(this.enemyRoot);
-    this.enemies = new Map(); // id -> enemy obj
+    this.enemies = new Map();
     this.particles = [];
-    this.partGeo = new THREE.BoxGeometry(0.11, 0.11, 0.11);
+    this.tracers = [];
+    this.partGeo = new THREE.BoxGeometry(0.10, 0.10, 0.10);
+    this.tracerGeo = new THREE.CylinderGeometry(0.012, 0.006, 1.0, 6);
+    this.tracerGeo.rotateX(Math.PI / 2);
 
     this.targetFov = BASE_FOV;
     this.demoVisible = false;
@@ -258,7 +270,7 @@ export class Scene3D {
     this.demoVisible = enabled;
     this.demoRoom.visible = enabled;
     if (enabled) {
-      this.scene.fog = new THREE.FogExp2(0x11161f, 0.028);
+      this.scene.fog = new THREE.FogExp2(0x11161f, 0.025);
       this.renderer.setClearColor(0x11161f, 1);
     } else {
       this.scene.fog = null;
@@ -274,7 +286,59 @@ export class Scene3D {
     this.targetFov = fov;
   }
 
-  // --- Enemy management ---
+  // Project a 3D world point to normalized screen coords { x: 0..1, y: 0..1, visible }
+  projectToScreen(worldPos) {
+    this.camera.updateMatrixWorld(true);
+    const v = worldPos.clone().project(this.camera);
+    return {
+      x: (v.x + 1) * 0.5,
+      y: (1 - v.y) * 0.5,
+      visible: v.z < 1
+    };
+  }
+
+  // Glowing tracer streak flying from barrel tip toward target
+  spawnTracer(startWorld, endWorld, colorHex = 0xffd54f) {
+    const dir = endWorld.clone().sub(startWorld);
+    const totalDist = Math.max(1.5, dir.length());
+    dir.normalize();
+    const len = Math.min(2.8, totalDist * 0.45);
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const mesh = new THREE.Mesh(this.tracerGeo, mat);
+    mesh.scale.set(1, 1, len);
+    mesh.position.copy(startWorld).addScaledVector(dir, len * 0.55);
+    mesh.lookAt(endWorld);
+    this.enemyRoot.add(mesh);
+    this.tracers.push({
+      mesh,
+      dir,
+      speed: 75,
+      remaining: Math.max(0.08, Math.min(0.24, totalDist / 75)),
+      life: 0.14
+    });
+  }
+
+  spawnHitSparks(pos) {
+    for (let i = 0; i < 8; i++) {
+      const mat = new THREE.MeshBasicMaterial({ color: i % 2 === 0 ? 0xffeb3b : 0xff7043 });
+      const m = new THREE.Mesh(this.partGeo, mat);
+      m.scale.setScalar(0.55);
+      m.position.copy(pos);
+      this.enemyRoot.add(m);
+      this.particles.push({
+        mesh: m,
+        vel: new THREE.Vector3((Math.random() - 0.5) * 6, (Math.random() - 0.1) * 5, (Math.random() - 0.5) * 6),
+        life: 0.25 + Math.random() * 0.15
+      });
+    }
+  }
+
   clearEnemies() {
     for (const e of this.enemies.values()) {
       this.enemyRoot.remove(e.mesh.group);
@@ -322,24 +386,27 @@ export class Scene3D {
 
   flashEnemyHit(id) {
     const e = this.enemies.get(id);
-    if (e) e.hitFlash = 0.14;
+    if (e) {
+      e.hitFlash = 0.14;
+      this.spawnHitSparks(e.mesh.group.position);
+    }
   }
 
   spawnExplosion(pos) {
-    for (let i = 0; i < 18; i++) {
-      const mat = new THREE.MeshBasicMaterial({ color: i % 2 === 0 ? 0xff9800 : 0xffeb3b });
+    const palette = [0xff5722, 0xff9800, 0xffeb3b, 0xffffff];
+    for (let i = 0; i < 24; i++) {
+      const mat = new THREE.MeshBasicMaterial({ color: palette[i % palette.length] });
       const m = new THREE.Mesh(this.partGeo, mat);
       m.position.copy(pos);
       this.enemyRoot.add(m);
       this.particles.push({
         mesh: m,
-        vel: new THREE.Vector3((Math.random() - 0.5) * 9, (Math.random() - 0.2) * 8, (Math.random() - 0.5) * 9),
-        life: 0.45 + Math.random() * 0.35
+        vel: new THREE.Vector3((Math.random() - 0.5) * 10, (Math.random() - 0.15) * 9, (Math.random() - 0.5) * 10),
+        life: 0.45 + Math.random() * 0.4
       });
     }
   }
 
-  // Check if crosshair ray hits any virtual Co-op enemy
   raycastEnemy() {
     const origin = this.camera.position.clone();
     const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
@@ -362,13 +429,26 @@ export class Scene3D {
   }
 
   update(dt, now) {
-    // Smooth FOV zoom
     if (Math.abs(this.camera.fov - this.targetFov) > 0.05) {
       this.camera.fov += (this.targetFov - this.camera.fov) * Math.min(1, dt * 12);
       this.camera.updateProjectionMatrix();
     }
 
     this.weapons.update(dt);
+
+    // Update glowing tracer streaks
+    for (let i = this.tracers.length - 1; i >= 0; i--) {
+      const tr = this.tracers[i];
+      tr.life -= dt;
+      if (tr.life <= 0) {
+        this.enemyRoot.remove(tr.mesh);
+        tr.mesh.material.dispose();
+        this.tracers.splice(i, 1);
+        continue;
+      }
+      tr.mesh.position.addScaledVector(tr.dir, tr.speed * dt);
+      tr.mesh.material.opacity = Math.min(1, tr.life * 8);
+    }
 
     // Animate virtual enemies
     for (const e of this.enemies.values()) {
@@ -379,19 +459,16 @@ export class Scene3D {
 
       for (const r of e.mesh.rotors) r.rotation.z += dt * 28;
 
-      // HP bar scaling
       const frac = Math.max(0, Math.min(1, e.hp / Math.max(1, e.maxHp)));
       e.mesh.hpFill.scale.x = frac;
-      e.mesh.hpFill.position.x = -(1 - frac) * 0.43;
+      e.mesh.hpFill.position.x = -(1 - frac) * 0.45;
 
-      // Hit flash
       if (e.hitFlash > 0) {
         e.hitFlash -= dt;
-        e.mesh.bodyMat.emissive.setHex(e.hitFlash > 0 ? 0xffffff : 0x000000);
-        e.mesh.bodyMat.emissiveIntensity = e.hitFlash > 0 ? 0.65 : 0;
+        e.mesh.bodyMat.emissive.setHex(e.hitFlash > 0 ? 0xffbb66 : 0x000000);
+        e.mesh.bodyMat.emissiveIntensity = e.hitFlash > 0 ? 0.85 : 0;
       }
 
-      // Telegraph red laser when charging
       if (e.charging) {
         e.mesh.laser.visible = true;
         const pts = e.mesh.laser.geometry.attributes.position;
@@ -403,7 +480,6 @@ export class Scene3D {
       }
     }
 
-    // Update explosion particles
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.life -= dt;

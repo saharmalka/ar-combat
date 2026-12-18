@@ -1,26 +1,25 @@
+import * as THREE from 'three';
 import {
-  WEAPONS, WEAPON_ORDER, SHIRT_COLORS, QR_BONUSES,
+  WEAPONS, WEAPON_ORDER, SHIRT_COLORS,
   MAX_HP, MAX_SHIELD, RESPAWN_SECONDS, BASE_FOV
 } from './config.js';
 import { sound } from './audio.js';
 import { Scene3D } from './scene3d.js';
 import { CameraFeed } from './camera.js';
 import { PersonDetector } from './aiDetector.js';
-import { QRBonusScanner } from './qrScanner.js';
 import { InputController, needsMotionPermission } from './input.js';
-
-export const APP_VERSION = 'v0.1.1';
 import { NetManager } from './net.js';
-import { renderPrintableQRCodes } from './qrModal.js';
+
+export const APP_VERSION = 'v0.2.0';
 
 const $ = (id) => document.getElementById(id);
+const RING_CIRCUMFERENCE = 2 * Math.PI * 26;
 
 export class ARCombatGame {
   constructor() {
     this.scene3d = new Scene3D($('gl-canvas'));
     this.cameraFeed = new CameraFeed($('cam-video'));
     this.detector = new PersonDetector((st, txt) => this._updateAiBadge(st, txt));
-    this.qrScanner = new QRBonusScanner();
     this.net = new NetManager();
     this.input = new InputController(document.body, {
       onReload: () => this.reload(),
@@ -30,9 +29,8 @@ export class ARCombatGame {
       onFireEnd: () => this.stopFire()
     });
 
-    // Lobby / Match settings
     this.playerName = 'שחקן 1';
-    this.mode = 'pvp'; // 'pvp' | 'coop'
+    this.mode = 'pvp';
     this.roundMinutes = 5;
     this.shirtColor = 'red';
     this.forceDemo = false;
@@ -40,19 +38,16 @@ export class ARCombatGame {
     this.isMultiplayer = false;
     this.rotateDismissed = false;
 
-    // Runtime state
-    this.state = 'menu'; // 'menu' | 'playing' | 'ended'
+    this.state = 'menu';
     this.roundEndAt = 0;
-    this.players = new Map(); // id -> { id, name, shirtColor, hp, shield, kills, deaths, streak, alive, respawnAt }
+    this.players = new Map();
     this.myId = this.net.peerId;
 
-    // Local combat state
     this.hp = MAX_HP;
     this.shield = MAX_SHIELD;
     this.alive = true;
     this.respawnUntil = 0;
-    this.damageBoostUntil = 0;
-    this.weaponId = 'm4';
+    this.weaponId = 'scar';
     this.ammo = {};
     this._resetAmmo();
 
@@ -61,17 +56,14 @@ export class ARCombatGame {
     this.reloading = false;
     this.reloadTimeout = null;
     this.ads = false;
-    this.qrActiveScan = false;
     this.crosshairSpread = 7;
 
-    // Co-op host wave state
     this.coopWave = 1;
     this.coopTeamScore = 0;
-    this.coopEnemies = new Map(); // id -> { id, type, x, y, z, angle, dist, hp, maxHp, speed, nextAttackAt, chargeUntil }
+    this.coopEnemies = new Map();
     this.coopNextId = 1;
     this.lastCoopSync = 0;
 
-    // Demo aim pad continuous hold
     this.demoPadDir = null;
 
     this._initUI();
@@ -94,7 +86,6 @@ export class ARCombatGame {
   }
 
   _initUI() {
-    // Shirt color swatches
     const swWrap = $('shirt-swatches');
     swWrap.innerHTML = '';
     for (const c of SHIRT_COLORS) {
@@ -111,7 +102,6 @@ export class ARCombatGame {
       swWrap.appendChild(b);
     }
 
-    // Mode buttons
     $('mode-group').querySelectorAll('.seg').forEach((btn) => {
       btn.onclick = () => {
         this.mode = btn.dataset.mode;
@@ -120,7 +110,6 @@ export class ARCombatGame {
       };
     });
 
-    // Duration buttons
     $('dur-group').querySelectorAll('.seg').forEach((btn) => {
       btn.onclick = () => {
         this.roundMinutes = Number(btn.dataset.dur);
@@ -131,7 +120,7 @@ export class ARCombatGame {
     $('chk-demo').onchange = (e) => { this.forceDemo = e.target.checked; };
     $('inp-name').oninput = (e) => { this.playerName = e.target.value.trim() || 'שחקן'; };
 
-    // Menu Actions
+    // Menu Actions (iOS user-gesture rule: request motion permission FIRST & synchronously!)
     $('btn-solo').onclick = () => {
       this._requestMotionFromGesture();
       sound.unlock();
@@ -195,21 +184,11 @@ export class ARCombatGame {
       }
     };
 
-    // Printable QR Codes Modal
-    $('btn-open-qr').onclick = async () => {
-      $('qr-modal').classList.remove('hidden');
-      await renderPrintableQRCodes($('qr-grid'));
-    };
-    $('btn-close-qr').onclick = () => $('qr-modal').classList.add('hidden');
-    $('btn-print-qr').onclick = () => window.print();
-
-    // Rotate overlay dismiss
     $('btn-dismiss-rotate').onclick = () => {
       this.rotateDismissed = true;
       $('rotate-overlay').classList.add('hidden');
     };
 
-    // HUD Combat Buttons
     const fireBtn = $('btn-fire');
     fireBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); sound.unlock(); fireBtn.classList.add('active'); this.startFire(); });
     const endFire = () => { fireBtn.classList.remove('active'); this.stopFire(); };
@@ -222,18 +201,10 @@ export class ARCombatGame {
     $('btn-ads').onclick = () => { sound.unlock(); this.toggleADS(); };
     $('btn-recenter').onclick = () => { this.input.recenter(); this._toast('הכיוון אופס למרכז'); };
     $('btn-enable-gyro').onclick = () => {
-      // Must be synchronous inside the tap for iOS Safari
       this._requestMotionFromGesture();
       sound.unlock();
       this.input.recenter();
-      this._gyroBannerDismissed = false;
       setTimeout(() => this._updateGyroUi(true), 600);
-    };
-
-    $('btn-qr-scan').onclick = () => {
-      this.qrActiveScan = !this.qrActiveScan;
-      $('btn-qr-scan').classList.toggle('active', this.qrActiveScan);
-      $('qr-scan-reticle').classList.toggle('hidden', !this.qrActiveScan);
     };
 
     $('btn-scoreboard').onclick = () => {
@@ -259,7 +230,6 @@ export class ARCombatGame {
     };
     $('btn-back-menu').onclick = () => this.exitToMenu();
 
-    // Demo Aim Pad buttons
     $('demo-aim-pad').querySelectorAll('button').forEach((b) => {
       b.addEventListener('pointerdown', (e) => { e.preventDefault(); this.demoPadDir = b.dataset.aim; });
       const stop = () => { this.demoPadDir = null; };
@@ -363,7 +333,6 @@ export class ARCombatGame {
     $('respawn-overlay').classList.add('hidden');
     $('scoreboard-modal').classList.add('hidden');
 
-    // Initialize players in solo mode
     if (!this.isMultiplayer) {
       this.players.clear();
       this._registerPlayer(this.myId, this.playerName, this.shirtColor);
@@ -377,41 +346,36 @@ export class ARCombatGame {
     this.shield = MAX_SHIELD;
     this.alive = true;
     this.respawnUntil = 0;
-    this.damageBoostUntil = 0;
     this._applyADSState(false);
     this.reloading = false;
     this.firing = false;
-    this.qrActiveScan = false;
-    this.qrScanner.resetCooldowns();
     this._resetAmmo();
-    this.selectWeapon('m4');
+    this.selectWeapon('scar', true);
     this.input.recenter();
 
     const durSec = overrideDurSec || this.roundMinutes * 60;
     this.roundEndAt = Date.now() + durSec * 1000;
 
-    // Motion permission is requested synchronously in the button handlers (iOS user-gesture rule).
-    // Fallback for starts without a gesture (e.g. guest started by host): try here; the HUD banner lets the user tap to enable.
     if (!needsMotionPermission()) this.input.requestGyroPermission().catch(() => {});
     this._matchStartedAt = performance.now();
-    this._gyroBannerDismissed = false;
+
     const camOk = await this.cameraFeed.start(this.forceDemo);
     this.inDemoMode = !camOk;
     this.scene3d.setDemoMode(this.inDemoMode);
     $('demo-aim-pad').classList.toggle('hidden', !this.inDemoMode);
 
-    // Room & mode pills
     $('hud-room').classList.toggle('hidden', !this.isMultiplayer);
     if (this.isMultiplayer) $('room-val').textContent = this.net.roomCode;
     $('hud-wave').classList.toggle('hidden', this.mode !== 'coop');
     $('hud-ai-badge').classList.toggle('hidden', this.mode !== 'pvp');
 
-    // Start AI person detector in PvP (lazy non-blocking)
     if (this.mode === 'pvp') {
       this.detector.init();
     }
 
-    // Start Co-op waves
+    // Spawn floating 3D AR weapons & ammo pickups around the room!
+    this.scene3d.pickups.spawnInitialSet();
+
     this.scene3d.clearEnemies();
     this.coopEnemies.clear();
     this.coopWave = 1;
@@ -442,7 +406,7 @@ export class ARCombatGame {
     const fallback = inp.motionFallbackActive;
     const elapsed = now - (this._matchStartedAt || now);
     let showBanner = false;
-    let sub = 'כדי שהרחפנים יישארו במקום בחדר כשמסובבים את הטלפון';
+    let sub = 'כדי שהרחפנים והנשקים יישארו במקום בחדר כשמסובבים את הטלפון';
     if (this.state === 'playing' && !recent && !fallback) {
       if (inp.permissionDenied) {
         showBanner = true;
@@ -456,7 +420,7 @@ export class ARCombatGame {
     banner.classList.toggle('hidden', !showBanner);
     if (showBanner) $('gyro-banner-sub').textContent = sub;
 
-    if (this.state === 'playing' && this.mode === 'coop') {
+    if (this.state === 'playing') {
       status.classList.remove('hidden');
       if (recent) { status.classList.remove('warn'); $('gyro-status-text').textContent = 'ג׳ירוסקופ פעיל'; }
       else if (fallback) { status.classList.remove('warn'); $('gyro-status-text').textContent = 'חיישני תנועה (גיבוי)'; }
@@ -473,7 +437,9 @@ export class ARCombatGame {
     this.cameraFeed.stop();
     this.scene3d.setDemoMode(false);
     this.scene3d.clearEnemies();
+    this.scene3d.pickups.clear();
     $('sniper-scope').classList.add('hidden');
+    $('pickup-ring').classList.add('hidden');
     $('hud').classList.add('hidden');
     $('btn-enable-gyro').classList.add('hidden');
     $('gyro-status').classList.add('hidden');
@@ -484,7 +450,7 @@ export class ARCombatGame {
   }
 
   // --- Weapons & Firing ---
-  selectWeapon(id) {
+  selectWeapon(id, immediate = false) {
     if (!WEAPONS[id]) return;
     if (this.reloading) {
       clearTimeout(this.reloadTimeout);
@@ -492,16 +458,17 @@ export class ARCombatGame {
       this.scene3d.weapons.cancelReload();
     }
     this.weaponId = id;
-    this.scene3d.weapons.setWeapon(id);
+    if (immediate) this.scene3d.weapons.setWeaponImmediate(id);
+    else this.scene3d.weapons.swapToWeapon(id);
     if (this.ads) this._applyADSState(false);
-    $('btn-weapon-lbl').textContent = id === 'm4' ? 'M4' : id === 'pistol' ? 'G19' : 'M24';
+    $('btn-weapon-lbl').textContent = WEAPONS[id].shortName;
     this._updateHud();
   }
 
   cycleWeapon() {
     const idx = WEAPON_ORDER.indexOf(this.weaponId);
     const next = WEAPON_ORDER[(idx + 1) % WEAPON_ORDER.length];
-    this.selectWeapon(next);
+    this.selectWeapon(next, false);
   }
 
   toggleADS(forceState = null) {
@@ -514,8 +481,9 @@ export class ARCombatGame {
     const cfg = WEAPONS[this.weaponId];
     $('btn-ads').classList.toggle('active', active);
     const useScope = active && cfg.scopeOverlay;
+    const hideCrosshair = active && (cfg.scopeOverlay || cfg.adsHolo);
     $('sniper-scope').classList.toggle('hidden', !useScope);
-    $('crosshair').classList.toggle('hidden', useScope);
+    $('crosshair').classList.toggle('hidden', hideCrosshair);
     this.scene3d.weapons.setADS(active, useScope);
     this.scene3d.setTargetFov(active ? cfg.adsFov : BASE_FOV);
     this.cameraFeed.setZoom(active ? cfg.videoZoom : 1);
@@ -552,20 +520,33 @@ export class ARCombatGame {
     this.scene3d.weapons.triggerShot(cfg);
     this.crosshairSpread = Math.min(34, this.crosshairSpread + cfg.crosshairKick);
 
-    // Compute damage (with optional QR Sniper boost)
-    const boostMult = Date.now() < this.damageBoostUntil ? 1.5 : 1.0;
-    const dmg = Math.round(cfg.dmg * boostMult);
+    const dmg = cfg.dmg;
+
+    // Spawn glowing 3D tracer from barrel tip downrange (or to hit enemy)
+    const muzzleWorld = this.scene3d.weapons.getMuzzleWorldPosition();
+    const camDir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.scene3d.camera.quaternion).normalize();
+    let tracerEnd = this.scene3d.camera.position.clone().addScaledVector(camDir, 32);
 
     if (this.mode === 'coop') {
       const hitEnemy = this.scene3d.raycastEnemy();
       if (hitEnemy) {
+        tracerEnd = hitEnemy.mesh.group.position.clone();
+        const scr = this.scene3d.projectToScreen(tracerEnd);
+        if (scr.visible) this._spawnDamageNumber(dmg, scr.x, scr.y);
         this._handleCoopShotHit(hitEnemy.id, dmg);
       }
     } else if (this.mode === 'pvp') {
       const person = this.detector.getCrosshairTarget();
       if (person) {
+        const cx = person.x + person.w * 0.5;
+        const cy = person.y + person.h * 0.3;
+        this._spawnDamageNumber(dmg, cx, cy);
         this._handlePvpShotHit(person, dmg);
       }
+    }
+
+    if (!this.scene3d.weapons.hiddenForScope) {
+      this.scene3d.spawnTracer(muzzleWorld, tracerEnd, cfg.id === 'sniper' ? 0xfff59d : 0xffca28);
     }
 
     this._updateHud();
@@ -591,17 +572,45 @@ export class ARCombatGame {
       a.mag += take;
       a.reserve -= take;
       this.reloading = false;
+      this.scene3d.weapons.cancelReload();
       this._updateHud();
     }, cfg.reloadTime * 1000);
+  }
+
+  // --- Floating 3D AR Pickup Handler (Aim-to-Pick-Up) ---
+  _onPickupCollected(item) {
+    const cfg = item.cfg;
+    sound.playPickup(cfg.kind === 'weapon');
+
+    if (cfg.kind === 'weapon') {
+      const wId = cfg.weaponId;
+      const wCfg = WEAPONS[wId];
+      this.ammo[wId].mag = wCfg.magSize;
+      this.ammo[wId].reserve = Math.min(wCfg.maxReserve, this.ammo[wId].reserve + wCfg.magSize * 2);
+      this.selectWeapon(wId, false);
+    } else if (cfg.kind === 'ammo') {
+      for (const id of WEAPON_ORDER) {
+        const wCfg = WEAPONS[id];
+        const add = id === this.weaponId ? wCfg.magSize * 2 : wCfg.magSize;
+        this.ammo[id].reserve = Math.min(wCfg.maxReserve, this.ammo[id].reserve + add);
+      }
+    } else if (cfg.kind === 'shield') {
+      this.shield = Math.min(MAX_SHIELD, this.shield + 50);
+    } else if (cfg.kind === 'medkit') {
+      this.hp = Math.min(MAX_HP, this.hp + 50);
+    }
+
+    const me = this.players.get(this.myId);
+    if (me) { me.hp = this.hp; me.shield = this.shield; }
+    this._toast(cfg.toast);
+    this._updateHud();
   }
 
   // --- PvP Hit Attribution & Damage ---
   _resolvePvpTarget(detectedPerson) {
     const opponents = Array.from(this.players.values()).filter((p) => p.id !== this.myId && p.alive);
     if (opponents.length === 0) return null;
-    if (opponents.length === 1) return opponents[0]; // 1v1: automatic attribution
-
-    // 3+ players: match torso HSV shirt color
+    if (opponents.length === 1) return opponents[0];
     const exact = opponents.find((p) => p.shirtColor === detectedPerson.shirtColor);
     return exact || opponents[0];
   }
@@ -611,7 +620,6 @@ export class ARCombatGame {
     sound.playHit(false);
 
     if (!this.isMultiplayer) {
-      // Solo practice feedback on AI person detection
       const me = this.players.get(this.myId);
       if (me) me.kills += 1;
       this._updateHud();
@@ -640,9 +648,7 @@ export class ARCombatGame {
       target.shield -= absorb;
       rem -= absorb;
     }
-    if (rem > 0) {
-      target.hp = Math.max(0, target.hp - rem);
-    }
+    if (rem > 0) target.hp = Math.max(0, target.hp - rem);
     const shieldBroken = prevShield > 0 && target.shield === 0;
 
     let eliminated = false;
@@ -694,9 +700,7 @@ export class ARCombatGame {
     }
     if (evt.targetId === this.myId) {
       this._triggerLocalDamageFeedback(evt.shieldBroken);
-      if (evt.eliminated) {
-        this._enterRespawn(evt.shooterName);
-      }
+      if (evt.eliminated) this._enterRespawn(evt.shooterName);
     }
   }
 
@@ -817,7 +821,6 @@ export class ARCombatGame {
       } else if (e.charging && now >= e.chargeUntil) {
         e.charging = false;
         e.nextAttackAt = now + 4500 + Math.random() * 3500;
-        // Deal damage to local player (or broadcast in co-op)
         this._applyCoopEnemyDamage(14);
       }
       this.scene3d.upsertEnemy(e);
@@ -855,46 +858,6 @@ export class ARCombatGame {
         if (this.state === 'playing') this._onLocalRespawn();
       }, RESPAWN_SECONDS * 1000);
     }
-  }
-
-  // --- QR Bonus Handling ---
-  applyQRImageData(imageData) {
-    const res = this.qrScanner.decodeImageData(imageData);
-    if (res) this._handleQRResult(res);
-    return res;
-  }
-
-  _handleQRResult(res) {
-    if (res.status === 'cooldown') {
-      this._toast(`הקוד בטעינה — נותרו ${res.remainingSec} שנ׳`);
-      return;
-    }
-    sound.playBonus();
-    if (this.qrActiveScan) {
-      this.qrActiveScan = false;
-      $('btn-qr-scan').classList.remove('active');
-      $('qr-scan-reticle').classList.add('hidden');
-    }
-
-    const code = res.code;
-    if (code === 'ARCOMBAT:AMMO') {
-      for (const id of WEAPON_ORDER) {
-        this.ammo[id].reserve = Math.min(WEAPONS[id].maxReserve, this.ammo[id].reserve + 60);
-      }
-    } else if (code === 'ARCOMBAT:HEALTH') {
-      this.hp = Math.min(MAX_HP, this.hp + 50);
-    } else if (code === 'ARCOMBAT:SHIELD') {
-      this.shield = Math.min(MAX_SHIELD, this.shield + 50);
-    } else if (code === 'ARCOMBAT:SNIPER') {
-      this.ammo.sniper.mag = WEAPONS.sniper.magSize;
-      this.ammo.sniper.reserve = Math.min(WEAPONS.sniper.maxReserve, this.ammo.sniper.reserve + 10);
-      this.damageBoostUntil = Date.now() + 15000;
-    }
-
-    const me = this.players.get(this.myId);
-    if (me) { me.hp = this.hp; me.shield = this.shield; }
-    this._toast(res.bonus.toast);
-    this._updateHud();
   }
 
   // --- Network Message Handling ---
@@ -955,11 +918,26 @@ export class ARCombatGame {
   }
 
   // --- HUD & Visual Helpers ---
+  _spawnDamageNumber(dmg, normX, normY) {
+    const host = $('dmg-popups');
+    if (!host) return;
+    const el = document.createElement('div');
+    el.className = 'dmg-num' + (dmg >= 50 ? ' crit' : '');
+    el.dir = 'ltr';
+    el.textContent = `-${dmg}`;
+    const jitterX = (Math.random() - 0.5) * 4;
+    const jitterY = (Math.random() - 0.5) * 3;
+    el.style.left = `${Math.max(10, Math.min(90, normX * 100 + jitterX))}%`;
+    el.style.top = `${Math.max(14, Math.min(82, normY * 100 + jitterY))}%`;
+    host.appendChild(el);
+    setTimeout(() => el.remove(), 780);
+  }
+
   _flashHitmarker(isKill) {
     const hm = $('hitmarker');
     hm.classList.add('show');
     clearTimeout(this._hmTimer);
-    this._hmTimer = setTimeout(() => hm.classList.remove('show'), isKill ? 240 : 130);
+    this._hmTimer = setTimeout(() => hm.classList.remove('show'), isKill ? 280 : 160);
   }
 
   _toast(text) {
@@ -1036,7 +1014,6 @@ export class ARCombatGame {
     this.lastFrame = now;
 
     if (this.state === 'playing') {
-      // Demo pad look
       if (this.demoPadDir === 'left') this.input.addManual(1.6 * dt, 0);
       else if (this.demoPadDir === 'right') this.input.addManual(-1.6 * dt, 0);
       else if (this.demoPadDir === 'up') this.input.addManual(0, 1.2 * dt);
@@ -1047,14 +1024,34 @@ export class ARCombatGame {
       this._updateGyroUi(false);
       this.scene3d.weapons.setSway(this.input.swayX, this.input.swayY);
 
-      // Full-auto continuous firing
+      // Subtle lens flare when aiming upward toward a light angle
+      const flare = $('lens-flare');
+      if (flare) {
+        const upFactor = Math.max(0, Math.min(1, (this.input.pitch - 0.18) / 0.55));
+        flare.style.opacity = (upFactor * 0.85).toFixed(2);
+      }
+
       if (this.firing && WEAPONS[this.weaponId].auto) {
         this._tryShoot();
       }
 
-      // Crosshair spread recovery
       this.crosshairSpread += (7 - this.crosshairSpread) * Math.min(1, dt * 12);
       $('crosshair').style.setProperty('--spread', `${this.crosshairSpread.toFixed(1)}px`);
+
+      // World-anchored floating 3D pickups + Aim-to-Pick-Up lock ring
+      const hover = this.alive
+        ? this.scene3d.pickups.update(dt, now, this.scene3d.camera, (item) => this._onPickupCollected(item))
+        : null;
+      const ringEl = $('pickup-ring');
+      if (hover) {
+        ringEl.classList.remove('hidden');
+        $('pickup-ring-lbl').textContent = hover.label;
+        const arc = $('pr-arc');
+        arc.style.stroke = hover.color;
+        arc.style.strokeDashoffset = String((RING_CIRCUMFERENCE * (1 - hover.progress)).toFixed(1));
+      } else {
+        ringEl.classList.add('hidden');
+      }
 
       // Round timer
       const remMs = Math.max(0, this.roundEndAt - Date.now());
@@ -1069,23 +1066,16 @@ export class ARCombatGame {
         this._showRoundEnd();
       }
 
-      // Respawn countdown display
       if (!this.alive && this.respawnUntil > 0) {
         const left = Math.max(0, Math.ceil((this.respawnUntil - Date.now()) / 1000));
         $('respawn-count').textContent = String(left);
       }
 
-      // Sniper damage boost badge
-      const boostLeft = Math.ceil((this.damageBoostUntil - Date.now()) / 1000);
-      $('boost-badge').classList.toggle('hidden', boostLeft <= 0);
-      if (boostLeft > 0) $('boost-sec').textContent = String(boostLeft);
-
-      // Co-op enemy simulation (host or solo)
       if (this.mode === 'coop' && (!this.isMultiplayer || this.net.role === 'host')) {
         this._updateCoopHost(dt, Date.now());
       }
 
-      // PvP AI person detection & target bracket
+      // PvP AI person detection + floating red HP bar over opponent's head
       if (this.mode === 'pvp') {
         if (this.cameraFeed.active) {
           this.detector.tick($('cam-video'), now);
@@ -1099,19 +1089,16 @@ export class ARCombatGame {
           box.style.top = `${(target.y * 100).toFixed(1)}%`;
           box.style.width = `${(target.w * 100).toFixed(1)}%`;
           box.style.height = `${(target.h * 100).toFixed(1)}%`;
+          const opp = this._resolvePvpTarget(target);
+          const oppHpPct = opp ? Math.max(0, Math.min(100, (opp.hp / MAX_HP) * 100)) : 100;
+          $('pvp-hp-fill').style.width = `${oppHpPct}%`;
           const sw = SHIRT_COLORS.find((c) => c.id === target.shirtColor);
-          $('ai-target-lbl').textContent = sw ? `מטרה (${sw.label})` : 'מטרה';
+          $('ai-target-lbl').textContent = opp ? opp.name : (sw ? `מטרה (${sw.label})` : 'מטרה');
         } else {
           box.classList.add('hidden');
         }
       } else {
         $('ai-target-box').classList.add('hidden');
-      }
-
-      // QR bonus scanner (active when button toggled, passive every ~750ms when not firing)
-      if (this.cameraFeed.active && (this.qrActiveScan || !this.firing)) {
-        const qrRes = this.qrScanner.scanVideo($('cam-video'), this.qrActiveScan, Date.now());
-        if (qrRes) this._handleQRResult(qrRes);
       }
     }
 

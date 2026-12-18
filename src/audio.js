@@ -33,22 +33,23 @@ class SoundEngine {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
 
-    if (weaponId === 'm4') {
-      // Crisp tactical 5.56 crack + punchy low thump
-      this._noiseBurst(t, 0.085, 1100, 0.85, 0.42);
-      this._noiseBurst(t, 0.04, 3400, 1.4, 0.25);
-      this._tone(t, 165, 48, 0.075, 'triangle', 0.38);
+    if (weaponId === 'scar') {
+      this._noiseBurst(t, 0.095, 1050, 0.8, 0.45);
+      this._noiseBurst(t, 0.042, 3200, 1.3, 0.26);
+      this._tone(t, 155, 44, 0.08, 'triangle', 0.4);
       setTimeout(() => this.playShellClink(), 310 + Math.random() * 90);
+    } else if (weaponId === 'smg') {
+      this._noiseBurst(t, 0.055, 1900, 1.2, 0.34);
+      this._tone(t, 230, 82, 0.045, 'triangle', 0.28);
+      setTimeout(() => this.playShellClink(), 250 + Math.random() * 80);
     } else if (weaponId === 'pistol') {
-      // Sharp 9mm pop
-      this._noiseBurst(t, 0.065, 1600, 1.1, 0.35);
-      this._tone(t, 240, 75, 0.055, 'triangle', 0.3);
+      this._noiseBurst(t, 0.065, 1600, 1.1, 0.36);
+      this._tone(t, 240, 75, 0.055, 'triangle', 0.31);
       setTimeout(() => this.playShellClink(), 280 + Math.random() * 80);
     } else if (weaponId === 'sniper') {
-      // Heavy 7.62 boom + long tail
-      this._noiseBurst(t, 0.24, 650, 0.6, 0.55);
+      this._noiseBurst(t, 0.24, 650, 0.6, 0.56);
       this._noiseBurst(t, 0.12, 2400, 0.9, 0.32);
-      this._tone(t, 130, 32, 0.18, 'sawtooth', 0.42);
+      this._tone(t, 130, 32, 0.18, 'sawtooth', 0.44);
       setTimeout(() => this.playShellClink(), 520);
     }
   }
@@ -67,15 +68,12 @@ class SoundEngine {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
     if (phase === 'start') {
-      // Mag release click + slide out
       this._tone(t, 920, 420, 0.04, 'square', 0.12);
       this._noiseBurst(t + 0.05, 0.07, 1800, 2.2, 0.08);
     } else if (phase === 'in') {
-      // Mag insert thud
       this._tone(t, 260, 110, 0.055, 'triangle', 0.22);
       this._tone(t + 0.04, 1150, 760, 0.03, 'square', 0.11);
     } else if (phase === 'bolt') {
-      // Charging handle / slide rack
       this._noiseBurst(t, 0.055, 2600, 1.8, 0.14);
       this._tone(t + 0.05, 1400, 900, 0.04, 'sawtooth', 0.12);
     }
@@ -94,9 +92,9 @@ class SoundEngine {
     this.unlock();
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
-    this._tone(t, 1850, 1350, 0.045, 'triangle', 0.22);
+    this._tone(t, 1850, 1350, 0.045, 'triangle', 0.24);
     if (isKill) {
-      this._tone(t + 0.055, 2400, 1950, 0.08, 'sine', 0.26);
+      this._tone(t + 0.055, 2400, 1950, 0.08, 'sine', 0.28);
     }
   }
 
@@ -112,14 +110,20 @@ class SoundEngine {
     }
   }
 
-  playBonus() {
+  playPickup(isWeapon = false) {
     if (this.muted) return;
     this.unlock();
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
-    this._tone(t, 660, 660, 0.07, 'sine', 0.18);
-    this._tone(t + 0.075, 880, 880, 0.07, 'sine', 0.18);
-    this._tone(t + 0.15, 1320, 1320, 0.14, 'sine', 0.22);
+    if (isWeapon) {
+      this._tone(t, 440, 660, 0.07, 'triangle', 0.2);
+      this._noiseBurst(t + 0.06, 0.06, 2200, 1.8, 0.14);
+      this._tone(t + 0.1, 880, 1180, 0.11, 'sine', 0.2);
+    } else {
+      this._tone(t, 660, 660, 0.06, 'sine', 0.18);
+      this._tone(t + 0.065, 990, 990, 0.07, 'sine', 0.18);
+      this._tone(t + 0.13, 1320, 1320, 0.12, 'sine', 0.2);
+    }
   }
 
   playEnemyWarn() {
