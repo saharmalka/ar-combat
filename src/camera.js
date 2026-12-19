@@ -4,12 +4,20 @@ export class CameraFeed {
     this.stream = null;
     this.active = false;
     this.zoom = 1;
+    this.lastError = null; // null | 'demo' | 'denied' | 'unavailable'
   }
 
   async start(forceDemo = false) {
     this.stop();
-    if (forceDemo || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (forceDemo) {
       this.active = false;
+      this.lastError = 'demo';
+      this.video.style.display = 'none';
+      return false;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      this.active = false;
+      this.lastError = 'unavailable';
       this.video.style.display = 'none';
       return false;
     }
@@ -29,9 +37,17 @@ export class CameraFeed {
       await this.video.play();
       this.video.style.display = 'block';
       this.active = true;
+      this.lastError = null;
       return true;
-    } catch {
+    } catch (err) {
       this.active = false;
+      const name = err?.name || '';
+      const msg = String(err?.message || '').toLowerCase();
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError' || msg.includes('denied') || msg.includes('permission')) {
+        this.lastError = 'denied';
+      } else {
+        this.lastError = 'unavailable';
+      }
       this.video.style.display = 'none';
       return false;
     }
