@@ -316,7 +316,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1>AR COMBAT</h1>
-              <span id="app-version" class="brand-ver mono">v0.6.0</span>
+              <span id="app-version" class="brand-ver mono">v0.7.0</span>
             </div>
             <span class="brand-sub">קרב מצלמה במציאות רבודה</span>
           </div>
@@ -339,6 +339,16 @@
         <!-- Primary Paths / Lobby Column -->
         <section class="menu-card tactical-card paths-card">
           <div id="lobby-idle" class="paths-stack">
+            <div id="deeplink-join-banner" class="deeplink-banner hidden" role="region" aria-label="הזמנה לחדר">
+              <div class="deeplink-copy">
+                <strong>🔗 הוזמנת לחדר <span id="deeplink-room-code" class="mono">----</span></strong>
+                <small>הזן שם שחקן ולחץ להצטרפות מהירה</small>
+              </div>
+              <div class="deeplink-actions">
+                <button id="btn-deeplink-join" class="btn-primary sm" type="button">▶ הצטרף לחדר</button>
+                <button id="btn-deeplink-dismiss" class="btn-ghost sm" type="button">ביטול</button>
+              </div>
+            </div>
             <div class="card-section-title">בחר מסלול משחק</div>
 
             <!-- Path 1: Solo Training -->
@@ -384,6 +394,17 @@
                 </div>
               </div>
               <button id="btn-leave-room" class="btn-ghost sm" type="button">עזוב חדר</button>
+            </div>
+
+            <div id="lobby-qr-wrap" class="lobby-qr-wrap hidden" aria-label="שיתוף חדר ב-QR">
+              <canvas id="lobby-qr-canvas" class="lobby-qr-canvas" width="112" height="112" aria-label="קוד QR להצטרפות לחדר"></canvas>
+              <div class="lobby-qr-info">
+                <div class="lobby-qr-title">סרוק עם הטלפון להצטרפות מהירה</div>
+                <div id="lobby-join-url" class="lobby-join-url mono" dir="ltr"></div>
+                <div class="lobby-qr-actions">
+                  <button id="btn-copy-link" class="btn-outline sm" type="button" title="העתק קישור ישיר לחדר">🔗 העתק קישור</button>
+                </div>
+              </div>
             </div>
 
             <div class="lobby-meta-bar">
@@ -504,6 +525,29 @@
       <h2>סובב את הטלפון לרוחב</h2>
       <p>המשחק מותאם לתצוגה רוחבית מלאה.</p>
       <button id="btn-dismiss-rotate" class="btn-outline sm" type="button">המשך בכל זאת</button>
+    </div>
+  </div>
+
+  <!-- Non-blocking Guest Auto-Reconnect Banner (v0.7.0) -->
+  <div id="reconnect-banner" class="reconnect-banner hidden" role="status" aria-live="polite">
+    <div class="reconnect-copy">
+      <span class="reconnect-dot" aria-hidden="true"></span>
+      <span id="reconnect-status-text">החיבור אבד — מתחבר מחדש לחדר…</span>
+    </div>
+    <div class="reconnect-actions">
+      <button id="btn-reconnect-retry" class="btn-outline sm" type="button">↻ נסה שוב</button>
+      <button id="btn-reconnect-menu" class="btn-ghost sm" type="button">חזור לתפריט</button>
+    </div>
+  </div>
+
+  <!-- Host Disconnected / Room Closed Notice (v0.7.0) -->
+  <div id="host-disconnect-modal" class="overlay-card hidden" role="alertdialog" aria-modal="true" aria-labelledby="host-dc-title">
+    <div class="overlay-inner tactical-card host-dc-card">
+      <h3 id="host-dc-title">המארח התנתק — החדר נסגר</h3>
+      <p id="host-dc-msg">החיבור למארח אבד ולא ניתן לחדש את החדר. כל המשאבים נוקו בבטחה.</p>
+      <div class="end-actions">
+        <button id="btn-host-dc-menu" class="btn-primary" type="button">חזור לתפריט</button>
+      </div>
     </div>
   </div>
 

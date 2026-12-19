@@ -57,7 +57,7 @@ try {
   // ===== 1. Version + alpha transparency + ready phase & countdown before timer =====
   {
     const { ctx, page } = await newPage();
-    assert.match(await page.textContent('#app-version'), /^v0\.(4|5|6)\.\d+$/);
+    assert.match(await page.textContent('#app-version'), /^v0\.(4|5|6|7)\.\d+$/);
     await page.check('#chk-demo');
     await page.click('#btn-solo');
     await page.waitForSelector('#hud:not(.hidden)');
