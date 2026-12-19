@@ -34,7 +34,7 @@ const PROFILES = [
   { name: 'Android Chrome (portrait 412x915)', startVp: { width: 915, height: 412 }, testVp: { width: 412, height: 915 }, orient: 0, ua: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36' },
 ];
 
-const summary = { profiles: {}, webxrSupported: null, webxrFallback: null, hwZoom: null, cameraLifecycleRegression: null };
+const summary = { profiles: {}, webxrSupported: null, webxrFallback: null, webxrDelayedCancel: null, hwZoom: null, hwZoomDelayed: null, fullscreen: null, cameraLifecycleRegression: null };
 
 try {
   // 1) Calibration, drift, recenter & zoom/overlay alignment across all 4 mobile profiles
@@ -425,6 +425,271 @@ try {
     summary.hwZoom = hwRes.snap;
     summary.cameraLifecycleRegression = { lateResult: hwRes.lateResult, lateTrackStopped: hwRes.lateTrackStopped };
     await ctx.close();
+  }
+
+  // 5) [P1] Delayed WebXR requestSession() cancelled on exitToMenu() AND on round end
+  {
+    const ctx = await browser.newContext({
+      viewport: { width: 915, height: 412 },
+      userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36',
+      hasTouch: true, isMobile: true, deviceScaleFactor: 1
+    });
+    await ctx.addInitScript(() => {
+      window.__xrEndCount = 0;
+      window.__pendingResolvers = [];
+      Object.defineProperty(navigator, 'xr', {
+        configurable: true,
+        value: {
+          isSessionSupported: async (mode) => mode === 'immersive-ar',
+          requestSession: () => new Promise((resolve) => {
+            const sess = {
+              addEventListener() {},
+              requestReferenceSpace: async (type) => ({ type }),
+              requestHitTestSource: async () => ({ cancel() {} }),
+              requestAnimationFrame() { return 1; },
+              async end() { window.__xrEndCount += 1; }
+            };
+            window.__pendingResolvers.push(() => resolve(sess));
+          })
+        }
+      });
+    });
+
+    const page = await ctx.newPage();
+    await page.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(300);
+    await page.check('#chk-demo');
+    await page.click('#mode-group [data-mode="coop"]');
+    await page.click('#btn-solo');
+    await page.evaluate(() => window.__game.scene3d.readyPromise);
+    await page.waitForFunction(() => window.__game.combatLive, { timeout: 15000 });
+
+    // Scenario A: exitToMenu() while requestSession() is still pending
+    const menuCancel = await page.evaluate(async () => {
+      const g = window.__game;
+      const p = g.toggleWebXR();
+      await new Promise((r) => setTimeout(r, 20));
+      g.exitToMenu();
+      const resolveLate = window.__pendingResolvers.shift();
+      resolveLate();
+      const res = await p;
+      return {
+        res,
+        endedCount: window.__xrEndCount,
+        status: g.webxr.getStatus(),
+        menuVisible: !document.getElementById('menu-screen').classList.contains('hidden'),
+      };
+    });
+    assert.equal(menuCancel.res, 'cancelled', 'Late WebXR session after exitToMenu must be cancelled');
+    assert.equal(menuCancel.endedCount, 1, 'Late WebXR session must have session.end() called');
+    assert.equal(menuCancel.status.active, false);
+    assert.equal(menuCancel.status.trackingMode, 'gyro');
+    assert.equal(menuCancel.menuVisible, true, 'UI must remain on menu screen');
+
+    // Scenario B: round end (_showRoundEnd) while requestSession() is still pending
+    await page.click('#btn-solo');
+    await page.waitForFunction(() => window.__game.combatLive, { timeout: 15000 });
+    const roundEndCancel = await page.evaluate(async () => {
+      const g = window.__game;
+      const p = g.toggleWebXR();
+      await new Promise((r) => setTimeout(r, 20));
+      g._showRoundEnd();
+      const resolveLate = window.__pendingResolvers.shift();
+      resolveLate();
+      const res = await p;
+      return {
+        res,
+        endedCount: window.__xrEndCount,
+        status: g.webxr.getStatus(),
+        resultsVisible: !document.getElementById('round-end-overlay').classList.contains('hidden'),
+      };
+    });
+    assert.equal(roundEndCancel.res, 'cancelled', 'Late WebXR session after round end must be cancelled');
+    assert.equal(roundEndCancel.endedCount, 2, 'Second late WebXR session must have session.end() called');
+    assert.equal(roundEndCancel.status.active, false);
+    assert.equal(roundEndCancel.status.trackingMode, 'gyro');
+    assert.equal(roundEndCancel.resultsVisible, true, 'Results overlay must remain visible');
+    summary.webxrDelayedCancel = { menuCancel, roundEndCancel };
+    await ctx.close();
+  }
+
+  // 6) [P2] Delayed & serialized hardware zoom applyConstraints() + confirmed-hardware CSS compensation
+  {
+    const ctx = await browser.newContext({ viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true, deviceScaleFactor: 1 });
+    await ctx.addInitScript(() => {
+      window.__inFlight = 0;
+      window.__maxConcurrent = 0;
+      window.__appliedTargets = [];
+      window.__hwResolvers = [];
+      window.__currentSettingZoom = 1;
+      try { Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', { set(v) { this.__src = v; }, get() { return this.__src || null; }, configurable: true }); } catch {}
+      HTMLVideoElement.prototype.play = function () { return Promise.resolve(); };
+      const track = {
+        kind: 'video',
+        getCapabilities: () => ({ zoom: { min: 1, max: 2, step: 0.1 } }),
+        getSettings: () => ({ zoom: window.__currentSettingZoom }),
+        applyConstraints: (c) => {
+          const z = c && c.advanced && c.advanced[0] && c.advanced[0].zoom;
+          window.__inFlight += 1;
+          if (window.__inFlight > window.__maxConcurrent) window.__maxConcurrent = window.__inFlight;
+          window.__appliedTargets.push(z);
+          return new Promise((resolve) => {
+            window.__hwResolvers.push(() => {
+              window.__currentSettingZoom = z;
+              window.__inFlight -= 1;
+              resolve();
+            });
+          });
+        },
+        stop() {}
+      };
+      if (!navigator.mediaDevices) Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true });
+      navigator.mediaDevices.getUserMedia = async () => ({ getTracks: () => [track], getVideoTracks: () => [track] });
+    });
+
+    const page = await ctx.newPage();
+    await page.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(300);
+
+    const zRes = await page.evaluate(async () => {
+      const g = window.__game;
+      await g.cameraFeed.start(false);
+
+      // Step 1: request 3x (hw max 2x) while applyConstraints is still pending
+      g.cameraFeed.setZoom(3);
+      const pendingSnap = {
+        desired: g.cameraFeed.desiredZoom,
+        confirmedHw: g.cameraFeed.confirmedHwZoom,
+        digital: g.cameraFeed.digitalZoom,
+        effective: Number((g.cameraFeed.confirmedHwZoom * g.cameraFeed.digitalZoom).toFixed(4)),
+        inFlight: window.__inFlight,
+      };
+
+      // Step 2: fire rapid updates (1.4x then 1.8x) while first call is still pending -> must serialize & coalesce to 1.8x
+      g.cameraFeed.setZoom(1.4);
+      g.cameraFeed.setZoom(1.8);
+      const rapidSnap = {
+        inFlight: window.__inFlight,
+        maxConcurrent: window.__maxConcurrent,
+        targetsSoFar: [...window.__appliedTargets],
+        confirmedHw: g.cameraFeed.confirmedHwZoom,
+        digital: g.cameraFeed.digitalZoom,
+        effective: Number((g.cameraFeed.confirmedHwZoom * g.cameraFeed.digitalZoom).toFixed(4)),
+      };
+
+      // Step 3: resolve first call (2x) -> confirmedHw becomes 2, next coalesced call (1.8x) starts
+      window.__hwResolvers.shift()();
+      await new Promise((r) => setTimeout(r, 20));
+      const midSnap = {
+        targetsSoFar: [...window.__appliedTargets],
+        inFlight: window.__inFlight,
+        maxConcurrent: window.__maxConcurrent,
+      };
+
+      // Step 4: resolve coalesced call (1.8x) -> confirmedHw becomes 1.8, digital becomes 1, effective = 1.8
+      window.__hwResolvers.shift()();
+      await new Promise((r) => setTimeout(r, 20));
+      const finalSnap = {
+        desired: g.cameraFeed.desiredZoom,
+        confirmedHw: g.cameraFeed.confirmedHwZoom,
+        digital: g.cameraFeed.digitalZoom,
+        effective: Number((g.cameraFeed.confirmedHwZoom * g.cameraFeed.digitalZoom).toFixed(4)),
+        targets: [...window.__appliedTargets],
+        maxConcurrent: window.__maxConcurrent,
+      };
+
+      return { pendingSnap, rapidSnap, midSnap, finalSnap };
+    });
+
+    assert.equal(zRes.pendingSnap.confirmedHw, 1, 'Before applyConstraints resolves, confirmedHwZoom must stay 1');
+    assert.equal(zRes.pendingSnap.digital, 3, 'CSS digital zoom must compensate for full 3x while hw zoom is pending');
+    assert.equal(zRes.pendingSnap.effective, 3, 'Effective zoom must equal 3x with zero transition mismatch');
+    assert.equal(zRes.rapidSnap.maxConcurrent, 1, 'Hardware applyConstraints calls must be strictly serialized');
+    assert.equal(zRes.rapidSnap.effective, 1.8, 'Effective zoom must immediately match latest desired zoom');
+    assert.deepEqual(zRes.finalSnap.targets, [2, 1.8], 'Rapid intermediate zoom (1.4) must coalesce to latest target (1.8)');
+    assert.equal(zRes.finalSnap.maxConcurrent, 1, 'Never more than 1 applyConstraints in flight');
+    assert.equal(zRes.finalSnap.confirmedHw, 1.8);
+    assert.equal(zRes.finalSnap.digital, 1);
+    assert.equal(zRes.finalSnap.effective, 1.8);
+    summary.hwZoomDelayed = zRes;
+    await ctx.close();
+  }
+
+  // 7) Fullscreen toggle button (supported browser tab vs unsupported iPhone Safari)
+  {
+    // Supported browser tab (mocked Fullscreen API)
+    const ctx = await browser.newContext({ viewport: { width: 915, height: 412 }, hasTouch: true, isMobile: true, deviceScaleFactor: 1 });
+    await ctx.addInitScript(() => {
+      window.__fsEl = null;
+      Object.defineProperty(document, 'fullscreenEnabled', { configurable: true, get: () => true });
+      Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => window.__fsEl });
+      Element.prototype.requestFullscreen = async function () {
+        window.__fsEl = this;
+        document.dispatchEvent(new Event('fullscreenchange'));
+      };
+      Document.prototype.exitFullscreen = async function () {
+        window.__fsEl = null;
+        document.dispatchEvent(new Event('fullscreenchange'));
+      };
+    });
+    const page = await ctx.newPage();
+    await page.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(300);
+
+    const menuFsVisible = await page.evaluate(() => !document.getElementById('btn-menu-fullscreen').classList.contains('hidden'));
+    assert.equal(menuFsVisible, true, 'Menu fullscreen button should be visible when Fullscreen API is supported');
+    await page.check('#chk-demo');
+    await page.click('#mode-group [data-mode="coop"]');
+    await page.click('#btn-solo');
+    await page.evaluate(() => window.__game.scene3d.readyPromise);
+    await page.waitForFunction(() => window.__game.combatLive, { timeout: 15000 });
+
+    const hudFsVisible = await page.evaluate(() => !document.getElementById('btn-fullscreen').classList.contains('hidden'));
+    assert.equal(hudFsVisible, true, 'HUD fullscreen button should be visible when supported');
+
+    await page.click('#btn-fullscreen');
+    await page.waitForTimeout(80);
+    const entered = await page.evaluate(() => ({
+      active: Boolean(document.fullscreenElement),
+      hasActiveClass: document.getElementById('btn-fullscreen').classList.contains('active'),
+      aria: document.getElementById('btn-fullscreen').getAttribute('aria-label'),
+    }));
+    assert.equal(entered.active, true);
+    assert.equal(entered.hasActiveClass, true);
+    assert.equal(entered.aria, 'צא ממסך מלא');
+
+    await page.click('#btn-fullscreen');
+    await page.waitForTimeout(80);
+    const exited = await page.evaluate(() => ({
+      active: Boolean(document.fullscreenElement),
+      hasActiveClass: document.getElementById('btn-fullscreen').classList.contains('active'),
+      aria: document.getElementById('btn-fullscreen').getAttribute('aria-label'),
+    }));
+    assert.equal(exited.active, false);
+    assert.equal(exited.hasActiveClass, false);
+    assert.equal(exited.aria, 'מסך מלא');
+    await ctx.close();
+
+    // Unsupported browser (iPhone Safari without Fullscreen API) -> buttons must hide cleanly
+    const ctx2 = await browser.newContext({ viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true, deviceScaleFactor: 1 });
+    await ctx2.addInitScript(() => {
+      Object.defineProperty(document, 'fullscreenEnabled', { configurable: true, get: () => false });
+      Object.defineProperty(document, 'webkitFullscreenEnabled', { configurable: true, get: () => false });
+    });
+    const page2 = await ctx2.newPage();
+    await page2.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page2.waitForTimeout(300);
+    const unsupported = await page2.evaluate(async () => ({
+      hudHidden: document.getElementById('btn-fullscreen').classList.contains('hidden'),
+      menuHidden: document.getElementById('btn-menu-fullscreen').classList.contains('hidden'),
+      toggleRet: await window.__game.toggleFullscreen(),
+    }));
+    assert.equal(unsupported.hudHidden, true, 'HUD fullscreen button must hide when Fullscreen API is unsupported');
+    assert.equal(unsupported.menuHidden, true, 'Menu fullscreen button must hide when Fullscreen API is unsupported');
+    assert.equal(unsupported.toggleRet, false);
+    await ctx2.close();
+
+    summary.fullscreen = { entered, exited, unsupported };
   }
 
   console.log('V06_AR_SUMMARY:', JSON.stringify(summary, null, 2));

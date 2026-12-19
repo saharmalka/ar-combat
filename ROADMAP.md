@@ -90,6 +90,10 @@
 - ✅ **עיגון אובייקט וירטואלי למשטח ב־WebXR עם גיבוי ג׳ירוסקופ (`src/webxr.js`, `src/scene3d.js`, `src/game.js`)**
   - זיהוי תמיכת `navigator.xr.isSessionSupported('immersive-ar')`, פתיחת סשן `immersive-ar` עם `hit-test`, כוונת משטח 3D, והצבת אובייקט וירטואלי מעוגן בקואורדינטות עולם.
   - חזרה אוטומטית וחלקה למצב ג׳ירוסקופ AR במכשירים לא נתמכים (כגון iPhone Safari או דסקטופ) או בסיום סשן.
+- ✅ **תיקוני סקירת Codex ב־PR #2:**
+  - ביטול בקשות WebXR מתעכבות (`_sessionReqId` ב־`src/webxr.js` וקריאה בלתי-מותנית ל־`stopSession()` ביציאה לתפריט, סיום סיבוב ופתיחת סיבוב חדש ב־`src/game.js`) עם סגירה מיידית של סשן שמגיע באיחור.
+  - סריאליזציה של זום חומרה (`_hwZoomInFlight` + `_pendingHwZoom` ב־`src/camera.js`) ופיצוי CSS דיגיטלי לפי `confirmedHwZoom` שאושר בפועל בלבד (ללא סטיית מעבר וללא הצטברות קריאות `applyConstraints`).
+  - כפתור מסך מלא (`#btn-fullscreen` ב־HUD ו־`#btn-menu-fullscreen` בתפריט) ללשוניות דפדפן רגילות עם זיהוי תמיכה (`fullscreenEnabled` / `webkitFullscreenEnabled`) והסתרה אוטומטית בדפדפנים לא נתמכים (כגון iPhone Safari).
 - ✅ **בדיקות אוטומטיות (`tests/v06-ar.mjs`) ותוצאות לפני/אחרי:**
   - סחיפת Yaw בסיבוב סימולציה של 60 שניות (`0.08°/s` + רעש): `5.127°` ← **`0.049°`** (-99.0%).
   - רעידת Yaw/Pitch RMS: `0.297° / 0.255°` ← **`0.027° / 0.021°`** (-91%).

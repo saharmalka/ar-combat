@@ -407,6 +407,7 @@ export class ARCombatGame {
       const b = $('btn-webxr');
       if (b) b.classList.toggle('hidden', !ok);
     });
+    this._initFullscreen();
     $('btn-enable-gyro').onclick = () => {
       this._requestMotionFromGesture();
       sound.unlock();
@@ -597,6 +598,10 @@ export class ARCombatGame {
   }
 
   async _startMatch(overrideDurSec = null) {
+    if (this.webxr) this.webxr.stopSession();
+    this.scene3d.clearAnchoredObjects();
+    $('btn-place-anchor')?.classList.add('hidden');
+    $('btn-webxr')?.classList.remove('active');
     this.state = 'playing';
     $('menu-screen').classList.add('hidden');
     $('hud').classList.remove('hidden');
@@ -1088,7 +1093,7 @@ export class ARCombatGame {
     this._updateZoomUi();
     this._applyADSState(false);
     this.scene3d.setZoomTarget(1, true);
-    if (this.webxr && this.webxr.active) this.webxr.stopSession();
+    if (this.webxr) this.webxr.stopSession();
     this.scene3d.clearAnchoredObjects();
     $('btn-place-anchor')?.classList.add('hidden');
     this.cameraFeed.stop();
@@ -1205,7 +1210,13 @@ export class ARCombatGame {
         this._updateGyroUi(true);
       }
     });
-    if (ok) {
+    if (ok === 'cancelled') {
+      $('btn-webxr')?.classList.remove('active');
+      $('btn-place-anchor')?.classList.add('hidden');
+      this._updateGyroUi(true);
+      return 'cancelled';
+    }
+    if (ok === true) {
       $('btn-webxr')?.classList.add('active');
       this._updateGyroUi(true);
       this._toast('WebXR פעיל — כוון למשטח לעיגון');
@@ -1243,6 +1254,70 @@ export class ARCombatGame {
       webxr: this.webxr.getStatus(),
       anchors: this.scene3d.getAnchoredObjects(),
     };
+  }
+
+  _isFullscreenSupported() {
+    const doc = document;
+    const root = doc.documentElement;
+    const enabled = Boolean(doc.fullscreenEnabled || doc.webkitFullscreenEnabled);
+    const hasReq = Boolean(root && (typeof root.requestFullscreen === 'function' || typeof root.webkitRequestFullscreen === 'function'));
+    return enabled && hasReq;
+  }
+
+  _isFullscreenActive() {
+    return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  }
+
+  _syncFullscreenUi() {
+    const supported = this._isFullscreenSupported();
+    const active = supported && this._isFullscreenActive();
+    const hudBtn = $('btn-fullscreen');
+    const menuBtn = $('btn-menu-fullscreen');
+    if (hudBtn) {
+      hudBtn.classList.toggle('hidden', !supported);
+      hudBtn.classList.toggle('active', active);
+      hudBtn.setAttribute('aria-label', active ? 'צא ממסך מלא' : 'מסך מלא');
+      hudBtn.title = active ? 'צא ממסך מלא' : 'מסך מלא';
+      hudBtn.textContent = active ? '⤢' : '⛶';
+    }
+    if (menuBtn) {
+      menuBtn.classList.toggle('hidden', !supported);
+      menuBtn.classList.toggle('active', active);
+      menuBtn.setAttribute('aria-label', active ? 'צא ממסך מלא' : 'מסך מלא');
+      menuBtn.title = active ? 'צא ממסך מלא' : 'מסך מלא';
+      menuBtn.textContent = active ? '⤢ צא ממסך מלא' : '⛶ מסך מלא';
+    }
+  }
+
+  _initFullscreen() {
+    this._syncFullscreenUi();
+    const onToggle = () => { sound.unlock(); this.toggleFullscreen(); };
+    const hudBtn = $('btn-fullscreen');
+    const menuBtn = $('btn-menu-fullscreen');
+    if (hudBtn) hudBtn.onclick = onToggle;
+    if (menuBtn) menuBtn.onclick = onToggle;
+    const onFsChange = () => this._syncFullscreenUi();
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+  }
+
+  async toggleFullscreen() {
+    if (!this._isFullscreenSupported()) return false;
+    try {
+      if (this._isFullscreenActive()) {
+        if (typeof document.exitFullscreen === 'function') await document.exitFullscreen();
+        else if (typeof document.webkitExitFullscreen === 'function') await document.webkitExitFullscreen();
+      } else {
+        const root = document.documentElement;
+        if (typeof root.requestFullscreen === 'function') await root.requestFullscreen();
+        else if (typeof root.webkitRequestFullscreen === 'function') await root.webkitRequestFullscreen();
+      }
+      this._syncFullscreenUi();
+      return this._isFullscreenActive();
+    } catch {
+      this._syncFullscreenUi();
+      return false;
+    }
   }
 
   startFire() {
@@ -2172,7 +2247,7 @@ export class ARCombatGame {
     this._updateZoomUi();
     if (this.ads) this._applyADSState(false);
     this.scene3d.setZoomTarget(1, true);
-    if (this.webxr && this.webxr.active) this.webxr.stopSession();
+    if (this.webxr) this.webxr.stopSession();
     this.scene3d.clearAnchoredObjects();
     $('btn-place-anchor')?.classList.add('hidden');
     // v0.4.0: stop camera tracks on the round-end screen (privacy + battery). Rematch restarts it.

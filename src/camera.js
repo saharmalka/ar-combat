@@ -25,9 +25,13 @@ export class CameraFeed {
     this.stream = null;
     this.active = false;
     this.zoom = 1;
-    this.hardwareZoom = 1;
+    this.desiredZoom = 1;
+    this.confirmedHwZoom = 1;
+    this.hardwareZoom = 1; // alias kept synced with confirmedHwZoom
     this.digitalZoom = 1;
     this.hardwareZoomRange = null; // { min, max, step } if MediaStreamTrack supports optical/hardware zoom
+    this._hwZoomInFlight = false;
+    this._pendingHwZoom = null;
     this.lastError = null; // null | 'demo' | 'denied' | 'unavailable'
     // v0.5.0 review fix: monotonic request generation. Every start() and every stop()
     // (exit to menu, round end, new round) bumps it, invalidating in-flight getUserMedia calls.
@@ -48,6 +52,7 @@ export class CameraFeed {
 
   _detectTrackCapabilities(stream) {
     this.hardwareZoomRange = null;
+    this.confirmedHwZoom = 1;
     this.hardwareZoom = 1;
     if (!stream) return;
     try {
@@ -60,8 +65,62 @@ export class CameraFeed {
           max: caps.zoom.max,
           step: caps.zoom.step || 0.1,
         };
+        if (typeof track.getSettings === 'function') {
+          const s = track.getSettings();
+          if (s && typeof s.zoom === 'number' && s.zoom >= caps.zoom.min && s.zoom > 0) {
+            this.confirmedHwZoom = s.zoom;
+            this.hardwareZoom = s.zoom;
+          }
+        }
       }
     } catch {}
+  }
+
+  _applyDigitalCompensation() {
+    const hw = this.confirmedHwZoom > 0 ? this.confirmedHwZoom : 1;
+    this.hardwareZoom = hw;
+    this.digitalZoom = Math.max(1, this.desiredZoom / hw);
+    this.video.style.transformOrigin = 'center center';
+    this.video.style.transform = this.digitalZoom > 1.005 ? `scale(${this.digitalZoom.toFixed(3)})` : 'none';
+  }
+
+  async _drainHwZoomQueue(reqId) {
+    if (this._hwZoomInFlight) return;
+    this._hwZoomInFlight = true;
+    try {
+      while (this._pendingHwZoom !== null) {
+        if (reqId !== this._reqId || !this.active || !this.stream || !this.hardwareZoomRange) {
+          this._pendingHwZoom = null;
+          break;
+        }
+        const track = this.stream.getVideoTracks && this.stream.getVideoTracks()[0];
+        if (!track || typeof track.applyConstraints !== 'function') {
+          this._pendingHwZoom = null;
+          break;
+        }
+        const targetHw = this._pendingHwZoom;
+        this._pendingHwZoom = null;
+        try {
+          await track.applyConstraints({ advanced: [{ zoom: targetHw }] });
+          if (reqId !== this._reqId || !this.active || !this.stream) break;
+          let confirmed = targetHw;
+          if (typeof track.getSettings === 'function') {
+            try {
+              const s = track.getSettings();
+              if (s && typeof s.zoom === 'number' && s.zoom > 0) confirmed = s.zoom;
+            } catch {}
+          }
+          this.confirmedHwZoom = confirmed;
+          this._applyDigitalCompensation();
+        } catch {
+          if (reqId !== this._reqId || !this.active) break;
+          // Hardware zoom failed: keep confirmedHwZoom unchanged and ensure CSS compensates fully.
+          this._applyDigitalCompensation();
+        }
+      }
+    } finally {
+      this._hwZoomInFlight = false;
+    }
   }
 
   getVideoDimensions() {
@@ -144,14 +203,18 @@ export class CameraFeed {
   }
 
   stop() {
-    this._reqId += 1; // cancel any pending getUserMedia (initial start or retry)
+    this._reqId += 1; // cancel any pending getUserMedia and invalidate in-flight applyConstraints
     if (this.stream) {
       this._stopTracks(this.stream);
       this.stream = null;
     }
     this.hardwareZoomRange = null;
+    this.desiredZoom = 1;
+    this.confirmedHwZoom = 1;
     this.hardwareZoom = 1;
     this.digitalZoom = 1;
+    this._pendingHwZoom = null;
+    this._hwZoomInFlight = false;
     this.video.srcObject = null;
     this.video.style.display = 'none';
     this.active = false;
@@ -159,34 +222,26 @@ export class CameraFeed {
   }
 
   /**
-   * Apply zoom factor (1.0..4.0). Uses hardware MediaStreamTrack zoom when supported,
-   * with seamless centered CSS digital zoom for the remainder (or full zoom when unsupported).
+   * Apply zoom factor (1.0..4.0).
+   * - Immediately compensates via CSS digital zoom against currently CONFIRMED hardware zoom
+   *   so confirmedHwZoom * digitalZoom === desiredZoom at every instant (zero transition mismatch).
+   * - Serializes async hardware applyConstraints() calls and coalesces rapid updates.
    */
   setZoom(scale) {
     const clamped = Math.max(1, Math.min(4, Number(scale) || 1));
+    this.desiredZoom = clamped;
     this.zoom = clamped;
 
-    let hw = 1;
+    // Immediately match desired total zoom using currently confirmed hardware zoom
+    this._applyDigitalCompensation();
+
     if (this.active && this.stream && this.hardwareZoomRange) {
-      const track = this.stream.getVideoTracks && this.stream.getVideoTracks()[0];
-      if (track && typeof track.applyConstraints === 'function') {
-        const { min, max } = this.hardwareZoomRange;
-        hw = Math.max(min, Math.min(max, clamped));
-        const reqId = this._reqId;
-        track.applyConstraints({ advanced: [{ zoom: hw }] }).catch(() => {
-          // If hardware constraint fails mid-stream, fall back to full CSS digital zoom
-          if (reqId === this._reqId) {
-            this.hardwareZoom = 1;
-            this.digitalZoom = this.zoom;
-            this.video.style.transformOrigin = 'center center';
-            this.video.style.transform = this.zoom > 1.005 ? `scale(${this.zoom.toFixed(3)})` : 'none';
-          }
-        });
+      const { min, max } = this.hardwareZoomRange;
+      const targetHw = Math.max(min, Math.min(max, clamped));
+      if (Math.abs(targetHw - this.confirmedHwZoom) > 0.005 || this._hwZoomInFlight) {
+        this._pendingHwZoom = targetHw;
+        this._drainHwZoomQueue(this._reqId);
       }
     }
-    this.hardwareZoom = hw;
-    this.digitalZoom = clamped / hw;
-    this.video.style.transformOrigin = 'center center';
-    this.video.style.transform = this.digitalZoom > 1.005 ? `scale(${this.digitalZoom.toFixed(3)})` : 'none';
   }
 }
