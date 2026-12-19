@@ -117,6 +117,23 @@
       <span id="pickup-ring-lbl" class="pickup-ring-lbl">איסוף...</span>
     </div>
 
+    <!-- v0.4.0 Ready / Loading sync + shared countdown -->
+    <div id="ready-overlay" class="ready-overlay hidden" dir="rtl">
+      <div id="ready-panel" class="ready-panel">
+        <h2>מתכוננים לקרב</h2>
+        <p id="ready-status" class="ready-status">מכין את המצלמה ומערכת הזיהוי...</p>
+        <div id="ready-players" class="ready-players"></div>
+        <div class="ready-actions">
+          <button id="btn-ready" class="btn-primary" type="button" disabled>טוען מצלמה וזיהוי...</button>
+          <button id="btn-ready-calibrate" class="btn-outline" type="button">כיול צבע חולצה</button>
+        </div>
+      </div>
+      <div id="ready-count" class="ready-count mono hidden">3</div>
+    </div>
+
+    <!-- Directional / source damage alert -->
+    <div id="dmg-direction" class="dmg-direction hidden" dir="rtl"></div>
+
     <!-- Toast Notification -->
     <div id="hud-toast" class="hidden"></div>
 
@@ -205,6 +222,7 @@
           </thead>
           <tbody id="end-sb-body"></tbody>
         </table>
+        <p id="rematch-status" class="rematch-status hidden"></p>
         <div class="end-actions">
           <button id="btn-rematch" class="btn-primary">סיבוב חדש</button>
           <button id="btn-back-menu" class="btn-ghost">חזרה לתפריט</button>
@@ -221,7 +239,7 @@
           <span class="brand-dot"></span>
           <h1>AR COMBAT</h1>
           <span class="brand-sub">קרב מצלמה ביתי</span>
-          <span id="app-version" class="brand-ver">v0.3.0</span>
+          <span id="app-version" class="brand-ver">v0.4.0</span>
         </div>
         <span class="brand-tip">כוונו לנשקים ותחמושת מרחפים בחדר לאיסוף אוטומטי</span>
       </div>
@@ -262,7 +280,9 @@
           <div class="field-row" id="shirt-row">
             <label>צבע חולצה (3+ שחקנים)</label>
             <div class="shirt-swatches" id="shirt-swatches"></div>
+            <button id="btn-calibrate-shirt" class="btn-ghost sm" type="button">כיול צבע חולצה</button>
           </div>
+          <div id="shirt-calib-status" class="shirt-calib-status"></div>
 
           <label class="toggle-row">
             <input type="checkbox" id="chk-demo" />

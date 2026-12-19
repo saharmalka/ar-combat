@@ -6,11 +6,83 @@ import {
 import { sound } from './audio.js';
 import { Scene3D } from './scene3d.js';
 import { CameraFeed } from './camera.js';
-import { PersonDetector } from './aiDetector.js';
+import { PersonDetector, classifyShirtColorDetailed } from './aiDetector.js';
 import { InputController, needsMotionPermission } from './input.js';
 import { NetManager } from './net.js';
 
-export const APP_VERSION = 'v0.3.0';
+export const APP_VERSION = 'v0.4.0';
+
+// ---------------------------------------------------------------------------
+// v0.4.0 stabilization helpers (exported for automated tests)
+// ---------------------------------------------------------------------------
+export const SHIRT_CONFIDENCE_MIN = 0.5;
+export const PERSON_SCORE_MIN_1V1 = 0.55;
+export const SOLO_TARGET_HP = 100;
+export const COUNTDOWN_MS = 3000;
+
+/**
+ * Resolve which opponent a detected person corresponds to, using shirt color + confidence.
+ * opponents: alive opponents [{ id, shirtColor, ... }]
+ * Returns { target, confidence, reason }.
+ *  - 1 opponent (1v1): accept when the person detection itself is confident.
+ *  - 2+ opponents: require the detected shirt color to match exactly one opponent AND
+ *    shirt-color confidence >= SHIRT_CONFIDENCE_MIN. Otherwise target = null (never guess).
+ */
+export function resolvePvpTargetByColor(opponents, detectedPerson, opts = {}) {
+  const minConf = opts.minConfidence ?? SHIRT_CONFIDENCE_MIN;
+  const list = (opponents || []).filter(Boolean);
+  const person = detectedPerson || {};
+  const shirtConf = typeof person.shirtConfidence === 'number' ? person.shirtConfidence : null;
+  if (list.length === 0) return { target: null, confidence: 0, reason: 'no_opponents' };
+
+  if (list.length === 1) {
+    const opp = list[0];
+    const detScore = typeof person.score === 'number' ? person.score : 1;
+    const colorAgrees = person.shirtColor && opp.shirtColor === person.shirtColor;
+    if (colorAgrees && (shirtConf === null || shirtConf >= minConf)) {
+      return { target: opp, confidence: shirtConf === null ? detScore : Math.max(shirtConf, detScore * 0.9), reason: 'color' };
+    }
+    if (detScore >= PERSON_SCORE_MIN_1V1) {
+      return { target: opp, confidence: detScore, reason: 'single_opponent' };
+    }
+    return { target: null, confidence: detScore, reason: 'low_person_score' };
+  }
+
+  const matches = list.filter((p) => p.shirtColor === person.shirtColor);
+  const conf = shirtConf === null ? 0.6 : shirtConf; // legacy injected detections without confidence
+  if (matches.length === 1 && conf >= minConf) {
+    return { target: matches[0], confidence: conf, reason: 'color' };
+  }
+  if (matches.length > 1) return { target: null, confidence: conf, reason: 'duplicate_colors' };
+  return { target: null, confidence: conf, reason: matches.length === 0 ? 'no_color_match' : 'low_confidence' };
+}
+
+/** Pick a free shirt color for a player, keeping desired if available. */
+export function pickFreeShirtColor(desired, takenColors) {
+  const taken = new Set(takenColors || []);
+  if (desired && SHIRT_COLORS.some((c) => c.id === desired) && !taken.has(desired)) return desired;
+  const free = SHIRT_COLORS.find((c) => !taken.has(c.id));
+  return free ? free.id : (desired || SHIRT_COLORS[0].id);
+}
+
+/**
+ * Host-side validation of an incoming damage report.
+ * Returns { ok, dmg, reason }.
+ */
+export function validateHitReport({ shooter, target, weaponId, matchActive, now, lastHitAt, minIntervalFactor = 0.6 }) {
+  const cfg = WEAPONS[weaponId];
+  if (!cfg) return { ok: false, reason: 'invalid_weapon' };
+  if (!matchActive) return { ok: false, reason: 'match_not_active' };
+  if (!shooter) return { ok: false, reason: 'unknown_shooter' };
+  if (!shooter.alive) return { ok: false, reason: 'dead_shooter' };
+  if (!target) return { ok: false, reason: 'unknown_target' };
+  if (!target.alive) return { ok: false, reason: 'dead_target' };
+  if (shooter.id === target.id) return { ok: false, reason: 'self_hit' };
+  const minInterval = (60000 / cfg.rpm) * minIntervalFactor;
+  if (typeof lastHitAt === 'number' && now - lastHitAt < minInterval) return { ok: false, reason: 'fire_rate' };
+  return { ok: true, dmg: cfg.dmg, reason: 'ok' };
+}
+
 
 const $ = (id) => document.getElementById(id);
 const RING_CIRCUMFERENCE = 2 * Math.PI * 26;
@@ -20,6 +92,17 @@ export class ARCombatGame {
     this.scene3d = new Scene3D($('gl-canvas'));
     this.cameraFeed = new CameraFeed($('cam-video'));
     this.detector = new PersonDetector((st, txt) => this._updateAiBadge(st, txt));
+    // v0.4.0: map detector (full video frame) boxes onto the visible object-fit:cover + zoomed view
+    this.detector.setViewMapper(() => {
+      const v = $('cam-video');
+      return {
+        videoW: v ? v.videoWidth : 0,
+        videoH: v ? v.videoHeight : 0,
+        viewW: v && v.clientWidth ? v.clientWidth : window.innerWidth,
+        viewH: v && v.clientHeight ? v.clientHeight : window.innerHeight,
+        zoom: this.cameraFeed.zoom || 1
+      };
+    });
     this.net = new NetManager();
     this.input = new InputController(document.body, {
       onReload: () => this.reload(),
@@ -66,6 +149,24 @@ export class ARCombatGame {
 
     this.demoPadDir = null;
 
+    // v0.4.0: readiness / countdown, shirt calibration, validation bookkeeping
+    this.roundPhase = 'idle'; // idle | loading | ready | countdown | live
+    this.combatLive = false;
+    this.roundDurationSec = 300;
+    this.readyPlayers = new Set();
+    this.localReady = false;
+    this.cameraReady = false;
+    this.rematchRequested = false;
+    this.rematchRequests = new Set();
+    this.calibratedShirt = null;
+    this._lastHitAt = new Map();
+    this._pickupSeen = new Map();
+    this._lastPickupAt = new Map();
+    this._soloTargets = [];
+    this._coopAttackIdx = 0;
+    this._uncertainToastAt = 0;
+    this.lastPvpResolution = null;
+
     this._initUI();
     this._initNetHandlers();
     this._checkOrientation();
@@ -95,10 +196,7 @@ export class ARCombatGame {
       b.style.background = c.hex;
       b.title = c.label;
       b.dataset.color = c.id;
-      b.onclick = () => {
-        this.shirtColor = c.id;
-        swWrap.querySelectorAll('.shirt-btn').forEach((x) => x.classList.toggle('active', x.dataset.color === c.id));
-      };
+      b.onclick = () => this._chooseShirtColor(c.id);
       swWrap.appendChild(b);
     }
 
@@ -197,6 +295,7 @@ export class ARCombatGame {
       this._requestMotionFromGesture();
       sound.unlock();
       if (this.net.role === 'host') {
+        this._hostEnforceUniqueColors();
         const durSec = this.roundMinutes * 60;
         this.net.send({ t: 'start', mode: this.mode, durSec, roster: this._serializePlayers() });
         this._startMatch(durSec);
@@ -235,18 +334,30 @@ export class ARCombatGame {
 
     $('btn-rematch').onclick = () => {
       this._requestMotionFromGesture();
+      sound.unlock();
+      if (this.isMultiplayer && this.net.role === 'guest') {
+        // Guests cannot start a round: ask the host and keep the end screen visible.
+        if (!this.rematchRequested) {
+          this.rematchRequested = true;
+          this.net.send({ t: 'rematch_request', id: this.myId });
+        }
+        this._setRematchUi('waiting');
+        return;
+      }
       $('round-end-overlay').classList.add('hidden');
       if (this.isMultiplayer && this.net.role === 'host') {
-        const durSec = this.roundMinutes * 60;
-        for (const p of this.players.values()) {
-          p.kills = 0; p.deaths = 0; p.streak = 0; p.hp = MAX_HP; p.shield = MAX_SHIELD; p.alive = true;
-        }
-        this.net.send({ t: 'start', mode: this.mode, durSec, roster: this._serializePlayers() });
-        this._startMatch(durSec);
+        this._hostStartRematch();
       } else if (!this.isMultiplayer) {
         this._startMatch();
       }
     };
+
+    const readyBtn = $('btn-ready');
+    if (readyBtn) readyBtn.onclick = () => { sound.unlock(); this._markLocalReady(true); };
+    for (const id of ['btn-calibrate-shirt', 'btn-ready-calibrate']) {
+      const b = $(id);
+      if (b) b.onclick = () => { sound.unlock(); this._calibrateShirtColor(); };
+    }
     $('btn-back-menu').onclick = () => this.exitToMenu();
 
     $('demo-aim-pad').querySelectorAll('button').forEach((b) => {
@@ -268,7 +379,10 @@ export class ARCombatGame {
       onPeerLeave: (pid) => {
         if (this.net.role === 'host') {
           this.players.delete(pid);
+          this.readyPlayers.delete(pid);
           this._renderLobbyPlayers();
+          this._refreshShirtSwatches();
+          if (this.state === 'playing') this._hostCheckAllReady();
           this.net.send({ t: 'roster', mode: this.mode, roster: this._serializePlayers() });
         } else if (pid === 'host') {
           this._toast('המארח התנתק מהחדר');
@@ -351,6 +465,7 @@ export class ARCombatGame {
     $('round-end-overlay').classList.add('hidden');
     $('respawn-overlay').classList.add('hidden');
     $('scoreboard-modal').classList.add('hidden');
+    this._setRematchUi(this.isMultiplayer && this.net.role === 'guest' ? 'guest' : 'host');
 
     if (!this.isMultiplayer) {
       this.players.clear();
@@ -373,7 +488,22 @@ export class ARCombatGame {
     this.input.recenter();
 
     const durSec = overrideDurSec || this.roundMinutes * 60;
-    this.roundEndAt = Date.now() + durSec * 1000;
+    this.roundDurationSec = durSec;
+    // v0.4.0: the round timer does NOT start until everyone is ready and the 3-2-1 countdown ends.
+    this.roundEndAt = 0;
+    this.roundPhase = 'loading';
+    this.combatLive = false;
+    this.localReady = false;
+    this.cameraReady = false;
+    this.readyPlayers = new Set(this._pendingReady ? Array.from(this._pendingReady) : []);
+    this._pendingReady = new Set();
+    this.rematchRequested = false;
+    this.rematchRequests = new Set();
+    this._lastHitAt.clear();
+    this._pickupSeen.clear();
+    this._lastPickupAt.clear();
+    this._soloTargets = [];
+    this._coopAttackIdx = 0;
 
     if (!needsMotionPermission()) this.input.requestGyroPermission().catch(() => {});
     this._matchStartedAt = performance.now();
@@ -403,10 +533,160 @@ export class ARCombatGame {
       this._spawnCoopWave(1);
     }
 
+    this._renderTimerIdle();
+    this._showReadyOverlay();
     this._updateHud();
     if (this.inDemoMode) {
       this._toast('מצב הדגמה פעיל (ללא מצלמה)');
     }
+
+    // Wait for AI detector in PvP (bounded), then auto-ready.
+    if (this.mode === 'pvp') {
+      await this._waitForDetector(20000);
+    }
+    if (this.state !== 'playing' || this.roundPhase !== 'loading') return;
+    this.cameraReady = true;
+    this.roundPhase = 'ready';
+    this._markLocalReady(false);
+  }
+
+  _waitForDetector(timeoutMs) {
+    const t0 = Date.now();
+    return new Promise((resolve) => {
+      const check = () => {
+        const st = this.detector.status;
+        if (st === 'ready' || st === 'unavailable' || Date.now() - t0 > timeoutMs || this.state !== 'playing') resolve();
+        else setTimeout(check, 120);
+      };
+      check();
+    });
+  }
+
+  _renderTimerIdle() {
+    const remSec = Math.max(0, Math.round(this.roundDurationSec));
+    const mm = String(Math.floor(remSec / 60)).padStart(2, '0');
+    const ss = String(remSec % 60).padStart(2, '0');
+    $('hud-timer').textContent = `${mm}:${ss}`;
+  }
+
+  // --- v0.4.0 Ready / Loading sync + shared 3-2-1 countdown ---
+  _showReadyOverlay() {
+    const ov = $('ready-overlay');
+    if (!ov) return;
+    ov.classList.remove('hidden');
+    $('ready-count').classList.add('hidden');
+    $('ready-panel').classList.remove('hidden');
+    const btn = $('btn-ready');
+    btn.disabled = true;
+    btn.textContent = 'טוען מצלמה וזיהוי...';
+    $('ready-status').textContent = 'מכין את המצלמה ומערכת הזיהוי...';
+    $('btn-ready-calibrate').classList.toggle('hidden', this.mode !== 'pvp');
+    this._renderReadyList();
+  }
+
+  _renderReadyList() {
+    const el = $('ready-players');
+    if (!el) return;
+    if (!this.isMultiplayer) { el.innerHTML = ''; return; }
+    el.innerHTML = Array.from(this.players.values()).map((p) => {
+      const rdy = this.readyPlayers.has(p.id);
+      return `<div class="ready-player ${rdy ? 'ok' : ''}"><span>${this._esc(p.name)}${p.id === this.myId ? ' (אתה)' : ''}</span><span>${rdy ? '✓ מוכן' : '… טוען'}</span></div>`;
+    }).join('');
+  }
+
+  _markLocalReady(manual) {
+    if (this.state !== 'playing') return;
+    if (this.roundPhase !== 'ready' && this.roundPhase !== 'loading') return;
+    if (!this.cameraReady && !manual) return;
+    if (this.localReady) return;
+    this.localReady = true;
+    const btn = $('btn-ready');
+    if (btn) { btn.disabled = true; btn.textContent = '✓ מוכן'; }
+
+    if (!this.isMultiplayer) {
+      this._beginCountdown(Date.now());
+      return;
+    }
+    if (this.net.role === 'host') {
+      this.readyPlayers.add(this.myId);
+      this._renderReadyList();
+      this._hostCheckAllReady();
+    } else {
+      this.net.send({ t: 'ready', id: this.myId });
+      if ($('ready-status')) $('ready-status').textContent = 'מוכן! ממתין לשאר השחקנים...';
+      // Re-send until the host starts the countdown (covers messages lost during loading)
+      clearInterval(this._readyRetry);
+      this._readyRetry = setInterval(() => {
+        if (this.state !== 'playing' || this.roundPhase === 'countdown' || this.roundPhase === 'live' || this.net.role !== 'guest') {
+          clearInterval(this._readyRetry);
+          return;
+        }
+        this.net.send({ t: 'ready', id: this.myId });
+      }, 1000);
+    }
+  }
+
+  _hostCheckAllReady() {
+    if (this.net.role !== 'host' || this.state !== 'playing') return;
+    if (this.roundPhase !== 'ready' && this.roundPhase !== 'loading') return;
+    const ids = Array.from(this.players.keys());
+    const allReady = ids.length > 0 && ids.every((id) => this.readyPlayers.has(id));
+    this.net.send({ t: 'ready_state', ready: Array.from(this.readyPlayers) });
+    if ($('ready-status')) {
+      $('ready-status').textContent = allReady ? 'כולם מוכנים!' : `מוכנים: ${ids.filter((id) => this.readyPlayers.has(id)).length}/${ids.length}`;
+    }
+    if (allReady && this.localReady) {
+      const startAt = Date.now();
+      this.net.send({ t: 'countdown', startAt, durMs: COUNTDOWN_MS, durSec: this.roundDurationSec });
+      this._beginCountdown(startAt);
+    }
+  }
+
+  _beginCountdown(startAt) {
+    if (this.state !== 'playing') return;
+    if (this.roundPhase === 'countdown' || this.roundPhase === 'live') return;
+    this.roundPhase = 'countdown';
+    this.countdownStartAt = startAt || Date.now();
+    this.combatLive = false;
+    this.firing = false;
+    const ov = $('ready-overlay');
+    if (ov) ov.classList.remove('hidden');
+    $('ready-panel')?.classList.add('hidden');
+    $('ready-count')?.classList.remove('hidden');
+    this._updateCountdownUi();
+  }
+
+  _updateCountdownUi() {
+    if (this.roundPhase !== 'countdown') return;
+    const el = this.countdownStartAt || Date.now();
+    const passed = Date.now() - el;
+    const c = $('ready-count');
+    if (passed < COUNTDOWN_MS) {
+      const n = 3 - Math.floor(passed / 1000);
+      const txt = String(Math.max(1, n));
+      if (c && c.textContent !== txt) {
+        c.textContent = txt;
+        c.classList.remove('pop');
+        void c.offsetWidth;
+        c.classList.add('pop');
+        sound.playEmpty?.();
+      }
+      return;
+    }
+    if (c && c.textContent !== 'צא!') {
+      c.textContent = 'צא!';
+      c.classList.add('go');
+    }
+    if (passed >= COUNTDOWN_MS + 650) this._goLive();
+  }
+
+  _goLive() {
+    if (this.state !== 'playing' || this.roundPhase === 'live') return;
+    this.roundPhase = 'live';
+    this.combatLive = true;
+    this.roundEndAt = Date.now() + this.roundDurationSec * 1000;
+    $('ready-overlay')?.classList.add('hidden');
+    $('ready-count')?.classList.remove('go');
   }
 
   _requestMotionFromGesture() {
@@ -449,8 +729,151 @@ export class ARCombatGame {
     }
   }
 
+
+  // --- v0.4.0 shirt color uniqueness & calibration ---
+  _takenShirtColors() {
+    if (!this.isMultiplayer) return new Set();
+    return new Set(Array.from(this.players.values()).filter((p) => p.id !== this.myId).map((p) => p.shirtColor));
+  }
+
+  _chooseShirtColor(colorId, silent = false) {
+    const taken = this._takenShirtColors();
+    if (taken.has(colorId)) {
+      const lbl = (SHIRT_COLORS.find((c) => c.id === colorId) || {}).label || colorId;
+      if (!silent) this._toast(`הצבע ${lbl} כבר תפוס ע״י שחקן אחר — בחר צבע אחר`);
+      this._refreshShirtSwatches();
+      return false;
+    }
+    this.shirtColor = colorId;
+    const me = this.players.get(this.myId);
+    if (me) me.shirtColor = colorId;
+    if (this.isMultiplayer) {
+      if (this.net.role === 'guest') this.net.send({ t: 'color_change', shirtColor: colorId });
+      else if (this.net.role === 'host') {
+        this._renderLobbyPlayers();
+        this.net.send({ t: 'roster', mode: this.mode, roster: this._serializePlayers() });
+      }
+    }
+    this._refreshShirtSwatches();
+    return true;
+  }
+
+  _refreshShirtSwatches() {
+    const wrap = $('shirt-swatches');
+    if (!wrap) return;
+    const taken = this._takenShirtColors();
+    wrap.querySelectorAll('.shirt-btn').forEach((b) => {
+      const isTaken = taken.has(b.dataset.color);
+      b.classList.toggle('taken', isTaken);
+      b.classList.toggle('active', b.dataset.color === this.shirtColor);
+      b.disabled = isTaken;
+      const lbl = (SHIRT_COLORS.find((c) => c.id === b.dataset.color) || {}).label || '';
+      b.title = isTaken ? `${lbl} (תפוס)` : lbl;
+    });
+    const note = $('shirt-calib-status');
+    if (note && this.calibratedShirt) {
+      const lbl = (SHIRT_COLORS.find((c) => c.id === this.calibratedShirt.color) || {}).label || '';
+      note.textContent = `זוהה בכיול: ${lbl} (${Math.round(this.calibratedShirt.confidence * 100)}%)`;
+    }
+  }
+
+  // Sample the center of the live camera image and classify the shirt color.
+  async _calibrateShirtColor() {
+    const status = $('shirt-calib-status');
+    let startedHere = false;
+    if (!this.cameraFeed.active && !this.forceDemo) {
+      if (status) status.textContent = 'מפעיל מצלמה לכיול...';
+      const ok = await this.cameraFeed.start(false);
+      startedHere = ok;
+    }
+    const video = $('cam-video');
+    let result = null;
+    if (this.cameraFeed.active && video && video.videoWidth > 0) {
+      try {
+        const c = document.createElement('canvas');
+        c.width = 160; c.height = 120;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(video, 0, 0, c.width, c.height);
+        
+        // Torso-like central region
+        result = classifyShirtColorDetailed(ctx, c.width * 0.2, c.height * 0.2, c.width * 0.6, c.height * 0.7);
+      } catch { result = null; }
+    }
+    if (startedHere && this.state === 'menu') this.cameraFeed.stop();
+
+    if (!result) {
+      // No camera (demo mode): confirm the currently selected distinct color.
+      const ok = this._chooseShirtColor(this.shirtColor, true);
+      const lbl = (SHIRT_COLORS.find((c) => c.id === this.shirtColor) || {}).label || '';
+      const txt = ok ? `צבע החולצה אושר: ${lbl}` : 'הצבע הנוכחי תפוס — בחר צבע אחר';
+      if (status) status.textContent = txt;
+      this._toast(txt);
+      return { confirmed: ok, color: this.shirtColor };
+    }
+
+    this.calibratedShirt = result;
+    const lbl = (SHIRT_COLORS.find((c) => c.id === result.color) || {}).label || result.color;
+    const pct = Math.round(result.confidence * 100);
+    let txt;
+    if (this._takenShirtColors().has(result.color)) {
+      txt = `זוהה ${lbl} (${pct}%) — הצבע תפוס, לבשו צבע אחר או בחרו צבע פנוי`;
+    } else {
+      this._chooseShirtColor(result.color, true);
+      txt = `זוהה צבע חולצה: ${lbl} (ביטחון ${pct}%)`;
+    }
+    if (status) status.textContent = txt;
+    this._toast(txt);
+    this._refreshShirtSwatches();
+    return result;
+  }
+
+  _hostEnforceUniqueColors() {
+    const seen = new Set();
+    for (const p of this.players.values()) {
+      if (seen.has(p.shirtColor)) p.shirtColor = pickFreeShirtColor(null, Array.from(seen));
+      seen.add(p.shirtColor);
+    }
+  }
+
+  _hostStartRematch() {
+    this._hostEnforceUniqueColors();
+    const durSec = this.roundMinutes * 60;
+    for (const p of this.players.values()) {
+      p.kills = 0; p.deaths = 0; p.streak = 0; p.hp = MAX_HP; p.shield = MAX_SHIELD; p.alive = true; p.respawnAt = 0;
+    }
+    this.rematchRequests = new Set();
+    this.net.send({ t: 'start', mode: this.mode, durSec, roster: this._serializePlayers() });
+    this._startMatch(durSec);
+  }
+
+  _setRematchUi(mode) {
+    const btn = $('btn-rematch');
+    const msg = $('rematch-status');
+    if (!btn) return;
+    if (mode === 'waiting') {
+      btn.textContent = 'ממתין למארח...';
+      btn.disabled = true;
+      if (msg) { msg.textContent = 'הבקשה לסיבוב חדש נשלחה למארח'; msg.classList.remove('hidden'); }
+    } else if (mode === 'guest') {
+      btn.textContent = 'בקש סיבוב חדש';
+      btn.disabled = false;
+      if (msg) msg.classList.add('hidden');
+    } else if (mode === 'host-requested') {
+      btn.textContent = 'סיבוב חדש';
+      btn.disabled = false;
+      if (msg) { msg.textContent = `${this.rematchRequests.size} שחקנים מבקשים סיבוב חדש`; msg.classList.remove('hidden'); }
+    } else {
+      btn.textContent = 'סיבוב חדש';
+      btn.disabled = false;
+      if (msg) msg.classList.add('hidden');
+    }
+  }
+
   exitToMenu() {
     this.state = 'menu';
+    this.roundPhase = 'idle';
+    this.combatLive = false;
+    $('ready-overlay')?.classList.add('hidden');
     this.firing = false;
     this._applyADSState(false);
     this.cameraFeed.stop();
@@ -509,7 +932,7 @@ export class ARCombatGame {
   }
 
   startFire() {
-    if (this.state !== 'playing' || !this.alive) return;
+    if (this.state !== 'playing' || !this.alive || !this.combatLive) return;
     this.firing = true;
     this._tryShoot();
   }
@@ -519,7 +942,7 @@ export class ARCombatGame {
   }
 
   _tryShoot() {
-    if (this.state !== 'playing' || !this.alive || this.reloading) return;
+    if (this.state !== 'playing' || !this.alive || this.reloading || !this.combatLive) return;
     const cfg = WEAPONS[this.weaponId];
     const now = performance.now();
     const minInterval = 60000 / cfg.rpm;
@@ -559,8 +982,8 @@ export class ARCombatGame {
       if (person) {
         const cx = person.x + person.w * 0.5;
         const cy = person.y + person.h * 0.3;
-        this._spawnDamageNumber(dmg, cx, cy);
-        this._handlePvpShotHit(person, dmg);
+        const confirmed = this._handlePvpShotHit(person, dmg);
+        if (confirmed) this._spawnDamageNumber(dmg, cx, cy);
       }
     }
 
@@ -621,44 +1044,111 @@ export class ARCombatGame {
 
     const me = this.players.get(this.myId);
     if (me) { me.hp = this.hp; me.shield = this.shield; }
+
+    // v0.4.0: tell the host about HP/shield pickups so the authoritative state includes them
+    if ((cfg.kind === 'shield' || cfg.kind === 'medkit') && this.isMultiplayer) {
+      if (this.net.role === 'guest') {
+        this.net.send({ t: 'pickup', pickupId: item.id, kind: cfg.kind });
+      } else if (this.net.role === 'host') {
+        this._hostApplyPickup(this.myId, item.id, cfg.kind, true);
+      }
+    }
     this._toast(cfg.toast);
     this._updateHud();
   }
 
   // --- PvP Hit Attribution & Damage ---
-  _resolvePvpTarget(detectedPerson) {
+  // Returns resolution { target, confidence, reason } (see resolvePvpTargetByColor)
+  _resolvePvpTargetDetailed(detectedPerson) {
+    if (!this.isMultiplayer) {
+      return { target: null, confidence: 1, reason: 'solo', solo: true };
+    }
     const opponents = Array.from(this.players.values()).filter((p) => p.id !== this.myId && p.alive);
-    if (opponents.length === 0) return null;
-    if (opponents.length === 1) return opponents[0];
-    const exact = opponents.find((p) => p.shirtColor === detectedPerson.shirtColor);
-    return exact || opponents[0];
+    return resolvePvpTargetByColor(opponents, detectedPerson);
+  }
+
+  _resolvePvpTarget(detectedPerson) {
+    if (!this.isMultiplayer) return null;
+    return this._resolvePvpTargetDetailed(detectedPerson).target;
+  }
+
+  _uncertainFeedback(reason) {
+    const now = performance.now();
+    if (now - this._uncertainToastAt < 900) return;
+    this._uncertainToastAt = now;
+    const conf = this.lastPvpResolution ? Math.round((this.lastPvpResolution.confidence || 0) * 100) : 0;
+    this._toast(reason === 'duplicate_colors' ? 'זיהוי לא ודאי — צבעי חולצה כפולים' : `זיהוי לא ודאי (${conf}%) — לא נספרה פגיעה`);
+  }
+
+  // Solo training: targets have 100 HP; a kill counts only when target HP reaches 0.
+  _soloTargetFor(person) {
+    const cx = person.x + person.w * 0.5;
+    const cy = person.y + person.h * 0.5;
+    let best = null, bestD = 0.22;
+    for (const t of this._soloTargets) {
+      const d = Math.hypot(t.cx - cx, t.cy - cy);
+      if (d < bestD) { best = t; bestD = d; }
+    }
+    if (!best) {
+      best = { cx, cy, hp: SOLO_TARGET_HP };
+      this._soloTargets.push(best);
+    }
+    best.cx = cx; best.cy = cy;
+    return best;
   }
 
   _handlePvpShotHit(detectedPerson, dmg) {
+    if (!this.isMultiplayer) {
+      const t = this._soloTargetFor(detectedPerson);
+      t.hp = Math.max(0, t.hp - dmg);
+      const killed = t.hp <= 0;
+      this._flashHitmarker(killed);
+      sound.playHit(killed);
+      if (killed) {
+        const me = this.players.get(this.myId);
+        if (me) me.kills += 1;
+        this._soloTargets = this._soloTargets.filter((x) => x !== t);
+        this._toast('פגיעה במטרה! +1');
+      }
+      this._updateHud();
+      return true;
+    }
+
+    const res = this._resolvePvpTargetDetailed(detectedPerson);
+    this.lastPvpResolution = res;
+    const target = res.target;
+    if (!target) {
+      this._uncertainFeedback(res.reason);
+      return false;
+    }
+
     this._flashHitmarker(false);
     sound.playHit(false);
 
-    if (!this.isMultiplayer) {
-      const me = this.players.get(this.myId);
-      if (me) me.kills += 1;
-      this._updateHud();
-      return;
-    }
-
-    const target = this._resolvePvpTarget(detectedPerson);
-    if (!target) return;
-
     if (this.net.role === 'host') {
-      this._hostApplyPvpHit(this.myId, target.id, dmg, this.weaponId);
+      this._hostApplyPvpHit(this.myId, target.id, this.weaponId);
     } else {
-      this.net.send({ t: 'hit', targetId: target.id, dmg, weaponId: this.weaponId });
+      // Host looks up damage by weaponId; dmg is informational only.
+      this.net.send({ t: 'hit', targetId: target.id, weaponId: this.weaponId, dmg: WEAPONS[this.weaponId].dmg, confidence: res.confidence });
     }
+    return true;
   }
 
-  _hostApplyPvpHit(shooterId, targetId, dmg, weaponId) {
+  _hostApplyPvpHit(shooterId, targetId, weaponId, claimedDmg = null) {
     const shooter = this.players.get(shooterId);
     const target = this.players.get(targetId);
-    if (!shooter || !target || !target.alive) return;
+    const now = Date.now();
+    const v = validateHitReport({
+      shooter, target, weaponId,
+      matchActive: this.state === 'playing' && this.combatLive && this.mode === 'pvp',
+      now,
+      lastHitAt: this._lastHitAt.get(shooterId)
+    });
+    this.lastHitValidation = v;
+    if (!v.ok) return false;
+    this._lastHitAt.set(shooterId, now);
+    const dmg = v.dmg; // authoritative weapon damage; claimed dmg is ignored
+    void claimedDmg;
 
     const prevShield = target.shield;
     let rem = dmg;
@@ -790,13 +1280,25 @@ export class ARCombatGame {
     if (this.isMultiplayer && this.net.role === 'guest') {
       this._flashHitmarker(false);
       sound.playHit(false);
-      this.net.send({ t: 'coop_hit', enemyId, dmg });
+      this.net.send({ t: 'coop_hit', enemyId, dmg, weaponId: this.weaponId });
       return;
     }
     this._hostApplyCoopHit(this.myId, enemyId, dmg);
   }
 
-  _hostApplyCoopHit(shooterId, enemyId, dmg) {
+  _hostApplyCoopHit(shooterId, enemyId, dmg, weaponId = null) {
+    if (this.state !== 'playing' || !this.combatLive) return;
+    const shooter = this.players.get(shooterId);
+    if (this.isMultiplayer && shooterId !== this.myId) {
+      if (!shooter || !shooter.alive) return;
+      if (weaponId !== null) {
+        if (!WEAPONS[weaponId]) return;
+        dmg = WEAPONS[weaponId].dmg;
+      } else {
+        const maxDmg = Math.max(...Object.values(WEAPONS).map((w) => w.dmg));
+        dmg = Math.max(0, Math.min(Number(dmg) || 0, maxDmg));
+      }
+    }
     const e = this.coopEnemies.get(enemyId);
     if (!e) return;
     e.hp -= dmg;
@@ -840,7 +1342,7 @@ export class ARCombatGame {
       } else if (e.charging && now >= e.chargeUntil) {
         e.charging = false;
         e.nextAttackAt = now + 4500 + Math.random() * 3500;
-        this._applyCoopEnemyDamage(14);
+        this._distributeCoopEnemyAttack(e, e.type === 'bot' ? 18 : 14);
       }
       this.scene3d.upsertEnemy(e);
     }
@@ -858,6 +1360,123 @@ export class ARCombatGame {
     }
   }
 
+  // v0.4.0: spread drone/bot attacks across all alive team members (host + guests)
+  _distributeCoopEnemyAttack(enemy, dmg) {
+    if (this.state !== 'playing' || !this.combatLive) return;
+    if (!this.isMultiplayer) {
+      this._applyCoopEnemyDamage(dmg);
+      return;
+    }
+    const aliveIds = Array.from(this.players.values()).filter((p) => p.alive).map((p) => p.id);
+    if (aliveIds.length === 0) return;
+    const targetId = aliveIds[this._coopAttackIdx % aliveIds.length];
+    this._coopAttackIdx++;
+    this._hostApplyCoopDamageToPlayer(targetId, dmg, enemy ? enemy.type : 'drone');
+  }
+
+  _hostApplyCoopDamageToPlayer(targetId, dmg, enemyType = 'drone') {
+    const target = this.players.get(targetId);
+    if (!target || !target.alive) return;
+    // Keep host's own authoritative record in sync with local vitals
+    const meRec = this.players.get(this.myId);
+    if (meRec) { meRec.hp = this.hp; meRec.shield = this.shield; meRec.alive = this.alive; }
+
+    const prevShield = target.shield;
+    let rem = dmg;
+    if (target.shield > 0) {
+      const ab = Math.min(target.shield, rem);
+      target.shield -= ab;
+      rem -= ab;
+    }
+    if (rem > 0) target.hp = Math.max(0, target.hp - rem);
+    const shieldBroken = prevShield > 0 && target.shield === 0;
+    let eliminated = false;
+    if (target.hp <= 0) {
+      eliminated = true;
+      target.alive = false;
+      target.deaths += 1;
+      target.streak = 0;
+      target.respawnAt = Date.now() + RESPAWN_SECONDS * 1000;
+      setTimeout(() => {
+        if (this.state !== 'playing') return;
+        const p = this.players.get(targetId);
+        if (!p || p.alive) return;
+        p.alive = true; p.hp = MAX_HP; p.shield = MAX_SHIELD; p.respawnAt = 0;
+        if (targetId === this.myId) this._onLocalRespawn();
+        this.net.send({ t: 'respawn', playerId: targetId, roster: this._serializePlayers() });
+        this._updateHud();
+      }, RESPAWN_SECONDS * 1000);
+    }
+
+    const evt = {
+      t: 'coop_damage',
+      targetId,
+      dmg,
+      enemyType,
+      hp: target.hp,
+      shield: target.shield,
+      shieldBroken,
+      eliminated,
+      roster: this._serializePlayers()
+    };
+    this.net.send(evt);
+    this._onCoopDamageEvent(evt);
+  }
+
+  _onCoopDamageEvent(evt) {
+    if (evt.roster) this._applyRoster(evt.roster);
+    if (evt.targetId === this.myId) {
+      const src = evt.enemyType === 'bot' ? 'רובוט אויב' : 'רחפן אויב';
+      this._triggerLocalDamageFeedback(evt.shieldBroken);
+      this._showDamageDirection(src);
+      if (evt.eliminated) this._enterRespawn(src);
+    } else {
+      const victim = this.players.get(evt.targetId);
+      if (victim && evt.eliminated) this._toast(`${victim.name} חוסל ע״י ${evt.enemyType === 'bot' ? 'רובוט' : 'רחפן'}!`);
+    }
+    this._updateHud();
+  }
+
+  _showDamageDirection(srcName) {
+    const el = $('dmg-direction');
+    if (!el) return;
+    el.textContent = `⚠ נפגעת מ${srcName}!`;
+    el.classList.remove('hidden');
+    clearTimeout(this._dirTimer);
+    this._dirTimer = setTimeout(() => el.classList.add('hidden'), 1200);
+  }
+
+  // v0.4.0: host validates & applies HP/shield pickups authoritatively
+  _hostApplyPickup(playerId, pickupId, kind, localAlreadyApplied = false) {
+    if (this.net.role !== 'host') return false;
+    const p = this.players.get(playerId);
+    if (!p || !p.alive || this.state !== 'playing') return false;
+    if (kind !== 'medkit' && kind !== 'shield' && kind !== 'hp') return false;
+    const key = `${playerId}:${pickupId || ''}`;
+    const now = Date.now();
+    if (pickupId && this._pickupSeen.has(key)) return false; // duplicate pickup id
+    const rateKey = `${playerId}:${kind}`;
+    const last = this._lastPickupAt.get(rateKey) || 0;
+    if (now - last < 120) return false; // unreasonable pickup rate (pickups are collected one at a time)
+    if (pickupId) this._pickupSeen.set(key, now);
+    this._lastPickupAt.set(rateKey, now);
+
+    if (playerId === this.myId) {
+      if (!localAlreadyApplied) {
+        if (kind === 'shield') this.shield = Math.min(MAX_SHIELD, this.shield + 50);
+        else this.hp = Math.min(MAX_HP, this.hp + 50);
+      }
+      p.hp = this.hp;
+      p.shield = this.shield;
+    } else {
+      if (kind === 'shield') p.shield = Math.min(MAX_SHIELD, p.shield + 50);
+      else p.hp = Math.min(MAX_HP, p.hp + 50);
+    }
+    this.net.send({ t: 'pickup_applied', playerId, kind, roster: this._serializePlayers() });
+    this._updateHud();
+    return true;
+  }
+
   _applyCoopEnemyDamage(dmg) {
     if (!this.alive) return;
     const prevSh = this.shield;
@@ -869,6 +1488,8 @@ export class ARCombatGame {
     }
     if (rem > 0) this.hp = Math.max(0, this.hp - rem);
     this._triggerLocalDamageFeedback(prevSh > 0 && this.shield === 0);
+    const meSync = this.players.get(this.myId);
+    if (meSync) { meSync.hp = this.hp; meSync.shield = this.shield; }
     if (this.hp <= 0) {
       const me = this.players.get(this.myId);
       if (me) { me.deaths += 1; me.streak = 0; }
@@ -883,24 +1504,108 @@ export class ARCombatGame {
   _handleNetMessage(msg, fromPid) {
     if (!msg || !msg.t) return;
     if (msg.t === 'join' && this.net.role === 'host') {
-      this._registerPlayer(msg.id || fromPid, msg.name, msg.shirtColor);
+      const pid = fromPid || msg.id;
+      const taken = Array.from(this.players.values()).filter((p) => p.id !== pid).map((p) => p.shirtColor);
+      const color = pickFreeShirtColor(msg.shirtColor, taken);
+      if (!this.players.has(pid)) this._registerPlayer(pid, msg.name, color);
+      else { const p = this.players.get(pid); p.name = msg.name || p.name; p.shirtColor = color; }
+      if (color !== msg.shirtColor) {
+        this.net.send({ t: 'color_assigned', playerId: pid, shirtColor: color, reason: 'taken' }, pid);
+      }
       this._renderLobbyPlayers();
+      this._refreshShirtSwatches();
       this.net.send({ t: 'roster', mode: this.mode, roster: this._serializePlayers() });
+      return;
+    }
+    if (msg.t === 'color_change' && this.net.role === 'host') {
+      const p = this.players.get(fromPid);
+      if (!p) return;
+      const taken = Array.from(this.players.values()).filter((q) => q.id !== fromPid).map((q) => q.shirtColor);
+      const color = pickFreeShirtColor(msg.shirtColor, taken);
+      p.shirtColor = color;
+      if (color !== msg.shirtColor) this.net.send({ t: 'color_assigned', playerId: fromPid, shirtColor: color, reason: 'taken' }, fromPid);
+      this._renderLobbyPlayers();
+      this._refreshShirtSwatches();
+      this.net.send({ t: 'roster', mode: this.mode, roster: this._serializePlayers() });
+      return;
+    }
+    if (msg.t === 'color_assigned') {
+      if (msg.playerId === this.myId && msg.shirtColor) {
+        this.shirtColor = msg.shirtColor;
+        const me = this.players.get(this.myId);
+        if (me) me.shirtColor = msg.shirtColor;
+        const lbl = (SHIRT_COLORS.find((c) => c.id === msg.shirtColor) || {}).label || msg.shirtColor;
+        this._toast(`הצבע שבחרת תפוס — שובצת לצבע ${lbl}`);
+        this._refreshShirtSwatches();
+      }
+      return;
+    }
+    if (msg.t === 'ready' && this.net.role === 'host') {
+      this._pendingReady = this._pendingReady || new Set();
+      this._pendingReady.add(fromPid);
+      if (this.state === 'playing') {
+        this.readyPlayers.add(fromPid);
+        this._renderReadyList();
+        this._hostCheckAllReady();
+      }
+      return;
+    }
+    if (msg.t === 'ready_state' && this.net.role === 'guest') {
+      this.readyPlayers = new Set(msg.ready || []);
+      this._renderReadyList();
+      if ($('ready-status') && this.localReady && this.roundPhase === 'ready') {
+        const total = this.players.size;
+        $('ready-status').textContent = `מוכנים: ${this.readyPlayers.size}/${total} — ממתין לשאר השחקנים...`;
+      }
+      return;
+    }
+    if (msg.t === 'countdown' && this.net.role === 'guest') {
+      if (msg.durSec) this.roundDurationSec = msg.durSec;
+      if (this.state !== 'playing') return;
+      this._beginCountdown(Date.now());
+      return;
+    }
+    if (msg.t === 'pickup' && this.net.role === 'host') {
+      this._hostApplyPickup(fromPid, msg.pickupId, msg.kind);
+      return;
+    }
+    if (msg.t === 'pickup_applied') {
+      if (msg.roster) this._applyRoster(msg.roster);
+      return;
+    }
+    if (msg.t === 'coop_damage') {
+      this._onCoopDamageEvent(msg);
+      return;
+    }
+    if (msg.t === 'rematch_request' && this.net.role === 'host') {
+      this.rematchRequests.add(fromPid);
+      const p = this.players.get(fromPid);
+      if (this.state === 'ended') {
+        this._toast(`${p ? p.name : 'שחקן'} מבקש סיבוב חדש`);
+        this._setRematchUi('host-requested');
+      }
       return;
     }
     if (msg.t === 'roster') {
       this.mode = msg.mode || this.mode;
       this._applyRoster(msg.roster || []);
+      const me = this.players.get(this.myId);
+      if (me && me.shirtColor && me.shirtColor !== this.shirtColor && this.state === 'menu') {
+        this.shirtColor = me.shirtColor;
+      }
+      this._refreshShirtSwatches();
+      // A guest that became ready before the roster listed everyone: re-check on host
       return;
     }
     if (msg.t === 'start') {
       this.mode = msg.mode || this.mode;
       if (msg.roster) this._applyRoster(msg.roster);
+      $('round-end-overlay').classList.add('hidden');
       this._startMatch(msg.durSec);
       return;
     }
     if (msg.t === 'hit' && this.net.role === 'host') {
-      this._hostApplyPvpHit(fromPid, msg.targetId, msg.dmg, msg.weaponId);
+      this._hostApplyPvpHit(fromPid, msg.targetId, msg.weaponId, msg.dmg);
       return;
     }
     if (msg.t === 'damage') {
@@ -913,7 +1618,7 @@ export class ARCombatGame {
       return;
     }
     if (msg.t === 'coop_hit' && this.net.role === 'host') {
-      this._hostApplyCoopHit(fromPid, msg.enemyId, msg.dmg);
+      this._hostApplyCoopHit(fromPid, msg.enemyId, msg.dmg, typeof msg.weaponId === 'string' ? msg.weaponId : null);
       return;
     }
     if (msg.t === 'coop_state' && this.net.role === 'guest') {
@@ -1012,8 +1717,16 @@ export class ARCombatGame {
   _showRoundEnd() {
     if (this.state === 'ended') return;
     this.state = 'ended';
+    this.roundPhase = 'ended';
+    this.combatLive = false;
     this.firing = false;
     if (this.ads) this._applyADSState(false);
+    // v0.4.0: stop camera tracks on the round-end screen (privacy + battery). Rematch restarts it.
+    this.cameraFeed.stop();
+    $('ready-overlay')?.classList.add('hidden');
+    $('ai-target-box').classList.add('hidden');
+    this.rematchRequested = false;
+    this._setRematchUi(this.isMultiplayer && this.net.role === 'guest' ? 'guest' : 'host');
     const sorted = Array.from(this.players.values()).sort((a, b) => b.kills - a.kills);
     const top = sorted[0];
     $('winner-text').textContent = this.mode === 'coop'
@@ -1031,6 +1744,10 @@ export class ARCombatGame {
   _loop(now) {
     const dt = Math.min(0.05, (now - this.lastFrame) / 1000);
     this.lastFrame = now;
+
+    if (this.state === 'playing' && this.roundPhase === 'countdown') {
+      this._updateCountdownUi();
+    }
 
     if (this.state === 'playing') {
       if (this.demoPadDir === 'left') this.input.addManual(1.6 * dt, 0);
@@ -1058,7 +1775,7 @@ export class ARCombatGame {
       $('crosshair').style.setProperty('--spread', `${this.crosshairSpread.toFixed(1)}px`);
 
       // World-anchored floating 3D pickups + Aim-to-Pick-Up lock ring
-      const hover = this.alive
+      const hover = this.alive && this.combatLive
         ? this.scene3d.pickups.update(dt, now, this.scene3d.camera, (item) => this._onPickupCollected(item))
         : null;
       const ringEl = $('pickup-ring');
@@ -1072,8 +1789,10 @@ export class ARCombatGame {
         ringEl.classList.add('hidden');
       }
 
-      // Round timer
-      const remMs = Math.max(0, this.roundEndAt - Date.now());
+      // Round timer (frozen until the shared countdown finished)
+      if (!this.combatLive) this._renderTimerIdle();
+      const remMs = this.combatLive ? Math.max(0, this.roundEndAt - Date.now()) : Infinity;
+      if (this.combatLive) {
       const remSec = Math.ceil(remMs / 1000);
       const mm = String(Math.floor(remSec / 60)).padStart(2, '0');
       const ss = String(remSec % 60).padStart(2, '0');
@@ -1084,13 +1803,14 @@ export class ARCombatGame {
         }
         this._showRoundEnd();
       }
+      }
 
       if (!this.alive && this.respawnUntil > 0) {
         const left = Math.max(0, Math.ceil((this.respawnUntil - Date.now()) / 1000));
         $('respawn-count').textContent = String(left);
       }
 
-      if (this.mode === 'coop' && (!this.isMultiplayer || this.net.role === 'host')) {
+      if (this.combatLive && this.mode === 'coop' && (!this.isMultiplayer || this.net.role === 'host')) {
         this._updateCoopHost(dt, Date.now());
       }
 
@@ -1108,11 +1828,25 @@ export class ARCombatGame {
           box.style.top = `${(target.y * 100).toFixed(1)}%`;
           box.style.width = `${(target.w * 100).toFixed(1)}%`;
           box.style.height = `${(target.h * 100).toFixed(1)}%`;
-          const opp = this._resolvePvpTarget(target);
-          const oppHpPct = opp ? Math.max(0, Math.min(100, (opp.hp / MAX_HP) * 100)) : 100;
-          $('pvp-hp-fill').style.width = `${oppHpPct}%`;
+          const res = this.isMultiplayer ? this._resolvePvpTargetDetailed(target) : null;
+          const opp = res ? res.target : null;
+          let oppHpPct = opp ? Math.max(0, Math.min(100, (opp.hp / MAX_HP) * 100)) : 100;
           const sw = SHIRT_COLORS.find((c) => c.id === target.shirtColor);
-          $('ai-target-lbl').textContent = opp ? opp.name : (sw ? `מטרה (${sw.label})` : 'מטרה');
+          let lbl;
+          if (!this.isMultiplayer) {
+            const cx = target.x + target.w * 0.5, cy = target.y + target.h * 0.5;
+            const st = this._soloTargets.find((t) => Math.hypot(t.cx - cx, t.cy - cy) < 0.22);
+            oppHpPct = st ? Math.max(0, Math.min(100, st.hp)) : 100;
+            lbl = 'מטרת אימון';
+          } else if (opp) {
+            lbl = opp.name;
+          } else {
+            const opponents = Array.from(this.players.values()).filter((p) => p.id !== this.myId && p.alive).length;
+            lbl = opponents >= 2 ? 'זיהוי לא ודאי' : (sw ? `מטרה (${sw.label})` : 'מטרה');
+          }
+          $('pvp-hp-fill').style.width = `${oppHpPct}%`;
+          $('ai-target-lbl').textContent = lbl;
+          box.classList.toggle('uncertain', !!res && !opp && this.players.size >= 3);
         } else {
           box.classList.add('hidden');
         }

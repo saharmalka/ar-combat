@@ -39,6 +39,7 @@ try {
     await page.check('#chk-demo');
     await page.click('#btn-solo');
     await page.evaluate(() => window.__game.scene3d.readyPromise);
+    await page.waitForFunction(() => window.__game.combatLive, { timeout: 15000 });
     await page.waitForTimeout(350);
 
     // Verify 4 floating pickups spawned in world space
@@ -56,8 +57,8 @@ try {
       g.ammo.scar.reserve = 60;
     });
 
-    // Wait ~180ms (halfway through 0.35s Aim-to-Pick-Up lock) -> capture v3-03-glb-pickups.png!
-    await page.waitForTimeout(190);
+    // Wait until the Aim-to-Pick-Up lock ring is showing (mid-lock) -> capture v3-03-glb-pickups.png!
+    await page.waitForFunction(() => !document.getElementById('pickup-ring').classList.contains('hidden'), { timeout: 5000 });
     const midLock = await page.evaluate(() => ({
       ringVisible: !document.getElementById('pickup-ring').classList.contains('hidden'),
       lbl: document.getElementById('pickup-ring-lbl').textContent,
@@ -131,7 +132,11 @@ try {
       host.waitForSelector('#hud:not(.hidden)'),
       guest.waitForSelector('#hud:not(.hidden)')
     ]);
-    await host.waitForTimeout(500);
+    await Promise.all([
+      host.waitForFunction(() => window.__game.combatLive, { timeout: 15000 }),
+      guest.waitForFunction(() => window.__game.combatLive, { timeout: 15000 })
+    ]);
+    await host.waitForTimeout(300);
 
     // Inject AI person detection on Host & verify floating red HP bar over opponent's head
     await host.evaluate(() => {
@@ -139,7 +144,7 @@ try {
         { x: 0.35, y: 0.22, w: 0.30, h: 0.62, score: 0.94, shirtColor: 'blue' }
       ]);
     });
-    await host.waitForTimeout(150);
+    await host.waitForFunction(() => !document.getElementById('ai-target-box').classList.contains('hidden'), { timeout: 5000 });
     const hpBarBefore = await host.evaluate(() => ({
       boxVisible: !document.getElementById('ai-target-box').classList.contains('hidden'),
       hpWidth: document.getElementById('pvp-hp-fill').style.width,
@@ -150,19 +155,19 @@ try {
     assert.equal(hpBarBefore.lbl, 'עומר');
 
     // Fire 3 SCAR-L shots (66 dmg -> 50 shield + 16 HP -> Guest at 84 HP)
-    await host.evaluate(() => {
+    await host.evaluate(async () => {
       const g = window.__game;
-      for (let i = 0; i < 3; i++) { g.lastShotAt = 0; g._tryShoot(); }
+      for (let i = 0; i < 3; i++) { g.lastShotAt = 0; g._tryShoot(); await new Promise((r) => setTimeout(r, 120)); }
     });
     await guest.waitForFunction(() => window.__game.shield === 0 && window.__game.hp === 84, { timeout: 5000 });
-    await host.waitForTimeout(120);
+    await host.waitForFunction(() => document.getElementById('pvp-hp-fill').style.width === '84%', { timeout: 5000 }).catch(() => {});
     const hpBarAfter = await host.evaluate(() => document.getElementById('pvp-hp-fill').style.width);
     assert.equal(hpBarAfter, '84%', 'Floating red HP bar over PvP target should reflect remaining 84% HP');
 
     // Fire 4 more shots -> eliminate Guest & verify 5s respawn
-    await host.evaluate(() => {
+    await host.evaluate(async () => {
       const g = window.__game;
-      for (let i = 0; i < 4; i++) { g.lastShotAt = 0; g._tryShoot(); }
+      for (let i = 0; i < 4; i++) { g.lastShotAt = 0; g._tryShoot(); await new Promise((r) => setTimeout(r, 120)); }
     });
     await guest.waitForFunction(() => !window.__game.alive, { timeout: 5000 });
     const hostKills = await host.evaluate(() => window.__game.players.get(window.__game.myId).kills);

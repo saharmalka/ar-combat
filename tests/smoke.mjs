@@ -48,7 +48,7 @@ try {
     gfxQuality: window.__game.graphicsQuality
   }));
   assert.equal(menuCheck.dir, 'rtl');
-  assert.equal(menuCheck.ver, 'v0.3.0');
+  assert.equal(menuCheck.ver, 'v0.4.0');
   assert.equal(menuCheck.hasQrOpen, false, 'QR print button must be removed');
   assert.equal(menuCheck.hasQrScan, false, 'QR scan button must be removed');
   assert.equal(menuCheck.hasQrModal, false, 'QR modal must be removed');
@@ -66,6 +66,7 @@ try {
   await page.check('#chk-demo');
   await page.click('#btn-solo');
   await page.evaluate(() => window.__game.scene3d.readyPromise);
+    await page.waitForFunction(() => window.__game.combatLive, { timeout: 15000 });
   await page.waitForTimeout(400);
 
   const assetCheck = await page.evaluate(() => ({
@@ -189,6 +190,7 @@ try {
   await page.click('#mode-group [data-mode="coop"]');
   await page.click('#btn-solo');
   await page.evaluate(() => window.__game.scene3d.readyPromise);
+    await page.waitForFunction(() => window.__game.combatLive, { timeout: 15000 });
   await page.waitForTimeout(500);
 
   // Switch to P226 Pistol (smg -> pistol) and wait until swap animation settles cleanly
@@ -247,7 +249,7 @@ try {
   const fatalErrors = errors.filter((e) => !e.includes('tfhub') && !e.includes('storage.googleapis.com') && !e.includes('Failed to fetch'));
   assert.equal(fatalErrors.length, 0, 'Unexpected errors: ' + fatalErrors.join('; '));
 
-  console.log('SMOKE v0.3.0 PASSED:', JSON.stringify({ assetCheck, alphaCheck, fireState, adsState, scopeState, combatRes, killCount }));
+  console.log('SMOKE v0.4.0 PASSED:', JSON.stringify({ assetCheck, alphaCheck, fireState, adsState, scopeState, combatRes, killCount }));
 } finally {
   await browser.close();
   srv.kill();

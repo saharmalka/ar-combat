@@ -814,3 +814,64 @@ html, body {
   .menu-grid { grid-template-columns: 1fr; }
   .brand-tip { display: none; }
 }
+
+/* v0.4.0 ready / countdown / calibration */
+.ready-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(5, 8, 12, 0.55);
+  pointer-events: auto;
+}
+.ready-panel {
+  min-width: min(420px, 86vw);
+  background: rgba(14, 18, 26, 0.92);
+  border: 1px solid rgba(255,255,255,0.14);
+  border-radius: 16px;
+  padding: 16px 20px;
+  text-align: center;
+  color: #fff;
+}
+.ready-panel h2 { margin: 0 0 6px; font-size: 22px; }
+.ready-status { margin: 0 0 8px; opacity: 0.9; }
+.ready-players { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.ready-player { display: flex; justify-content: space-between; gap: 16px; padding: 4px 8px; border-radius: 8px; background: rgba(255,255,255,0.06); }
+.ready-player.ok { color: #7dffb0; }
+.ready-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+.ready-count {
+  font-size: min(28vw, 160px);
+  font-weight: 800;
+  color: #fff;
+  text-shadow: 0 4px 24px rgba(0,0,0,0.65);
+  line-height: 1;
+}
+.ready-count.go { color: #7dffb0; font-size: min(18vw, 110px); }
+.ready-count.pop { animation: readyPop 0.35s ease-out; }
+@keyframes readyPop { from { transform: scale(1.45); opacity: 0.2; } to { transform: scale(1); opacity: 1; } }
+.shirt-btn.taken { opacity: 0.28; cursor: not-allowed; position: relative; }
+.shirt-btn.taken::after {
+  content: '✕';
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: #fff; font-size: 12px; text-shadow: 0 0 3px #000;
+}
+.shirt-btn { position: relative; }
+.shirt-calib-status { font-size: 12px; opacity: 0.85; min-height: 14px; }
+#ai-target-box.uncertain .corner { border-color: #ffd54f; }
+.dmg-direction {
+  position: absolute;
+  top: 22%;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  background: rgba(180, 20, 20, 0.82);
+  color: #fff;
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-weight: 700;
+  pointer-events: none;
+}
+.rematch-status { margin: 6px 0 0; color: #ffd54f; }
+.btn-primary:disabled, .btn-outline:disabled { opacity: 0.6; cursor: default; }

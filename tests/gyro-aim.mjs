@@ -98,6 +98,7 @@ try {
     await page.click('#mode-group [data-mode="coop"]');
     await page.click('#btn-solo');
     await page.evaluate(() => window.__game.scene3d.readyPromise);
+    await page.waitForFunction(() => window.__game.combatLive, { timeout: 15000 });
     await page.waitForTimeout(500);
 
     const key = String(orient);
