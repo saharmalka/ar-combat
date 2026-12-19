@@ -190,9 +190,15 @@ export class ARCombatGame {
     this._checkOrientation();
     window.addEventListener('resize', () => this._checkOrientation());
 
+    // WebXR render loop state (v0.6 review fix): while an immersive-ar session is active,
+    // frames are driven by renderer.setAnimationLoop instead of window.requestAnimationFrame.
+    this._rafId = 0;
+    this._xrLoopActive = false;
+    this.xrFrameCount = 0;
+
     this.lastFrame = performance.now();
     this._loop = this._loop.bind(this);
-    requestAnimationFrame(this._loop);
+    this._scheduleNextFrame();
   }
 
   _resetAmmo() {
@@ -403,10 +409,9 @@ export class ARCombatGame {
     if (btnWebxr) btnWebxr.onclick = () => { sound.unlock(); this.toggleWebXR(); };
     const btnPlace = $('btn-place-anchor');
     if (btnPlace) btnPlace.onclick = () => { sound.unlock(); this.placeSurfaceAnchor(); };
-    this.webxr.checkSupport().then((ok) => {
-      const b = $('btn-webxr');
-      if (b) b.classList.toggle('hidden', !ok);
-    });
+    // WebXR surface anchoring is experimental and OFF by default until verified on a physical Android ARCore device.
+    // Opt-in: ?webxr=1 URL parameter, or the "WebXR ניסיוני (Android ARCore)" toggle in Settings.
+    this._initWebXROptIn();
     this._initFullscreen();
     $('btn-enable-gyro').onclick = () => {
       this._requestMotionFromGesture();
@@ -599,6 +604,7 @@ export class ARCombatGame {
 
   async _startMatch(overrideDurSec = null) {
     if (this.webxr) this.webxr.stopSession();
+    this._stopXRRenderLoop();
     this.scene3d.clearAnchoredObjects();
     $('btn-place-anchor')?.classList.add('hidden');
     $('btn-webxr')?.classList.remove('active');
@@ -1094,6 +1100,7 @@ export class ARCombatGame {
     this._applyADSState(false);
     this.scene3d.setZoomTarget(1, true);
     if (this.webxr) this.webxr.stopSession();
+    this._stopXRRenderLoop();
     this.scene3d.clearAnchoredObjects();
     $('btn-place-anchor')?.classList.add('hidden');
     this.cameraFeed.stop();
@@ -1186,9 +1193,83 @@ export class ARCombatGame {
     this._toast(`זום ${Number.isInteger(next) ? next : next.toFixed(1)}×`);
   }
 
+  _readWebXROptIn() {
+    let fromUrl = false;
+    try { fromUrl = new URLSearchParams(window.location.search).get('webxr') === '1'; } catch {}
+    let fromSetting = false;
+    try { fromSetting = localStorage.getItem('ar_combat_webxr_experimental') === 'true'; } catch {}
+    return fromUrl || fromSetting;
+  }
+
+  _initWebXROptIn() {
+    this.webxrOptIn = this._readWebXROptIn();
+    const chk = $('chk-webxr-exp');
+    if (chk) {
+      chk.checked = this.webxrOptIn;
+      chk.onchange = () => this.setWebXROptIn(chk.checked);
+    }
+    this._refreshWebXRButton();
+  }
+
+  setWebXROptIn(enabled) {
+    this.webxrOptIn = !!enabled;
+    try { localStorage.setItem('ar_combat_webxr_experimental', this.webxrOptIn ? 'true' : 'false'); } catch {}
+    const chk = $('chk-webxr-exp');
+    if (chk) chk.checked = this.webxrOptIn;
+    if (!this.webxrOptIn && this.webxr) { this.webxr.stopSession(); this._stopXRRenderLoop(); }
+    this._refreshWebXRButton();
+  }
+
+  _refreshWebXRButton() {
+    const b = $('btn-webxr');
+    if (!b) return;
+    if (!this.webxrOptIn) { b.classList.add('hidden'); return; }
+    this.webxr.checkSupport().then((ok) => {
+      b.classList.toggle('hidden', !(ok && this.webxrOptIn));
+    });
+  }
+
+  _scheduleNextFrame() {
+    if (this._xrLoopActive || this._rafId) return; // XR loop drives frames; never stack rAF chains
+    this._rafId = window.requestAnimationFrame((t) => {
+      this._rafId = 0;
+      this._loop(t);
+    });
+  }
+
+  /** Switch frame driving to the Three.js XR animation loop bound to the session frame clock. */
+  _startXRRenderLoop() {
+    if (this._xrLoopActive) return;
+    this._xrLoopActive = true;
+    if (this._rafId) { window.cancelAnimationFrame(this._rafId); this._rafId = 0; }
+    const renderer = this.scene3d.renderer;
+    renderer.xr.enabled = true;
+    renderer.setAnimationLoop((time, xrFrame) => {
+      if (!this._xrLoopActive) return;
+      this.xrFrameCount += 1;
+      if (xrFrame) this.webxr.processXRFrame(xrFrame);
+      this._loop(time);
+    });
+  }
+
+  /** Leave the XR animation loop and cleanly resume the normal window rAF loop (single chain). */
+  _stopXRRenderLoop() {
+    const renderer = this.scene3d.renderer;
+    try { renderer.setAnimationLoop(null); } catch {}
+    try { renderer.xr.enabled = false; } catch {}
+    if (!this._xrLoopActive) return;
+    this._xrLoopActive = false;
+    this._scheduleNextFrame();
+  }
+
   async toggleWebXR() {
+    if (!this.webxrOptIn) {
+      $('btn-webxr')?.classList.add('hidden');
+      return false;
+    }
     if (this.webxr.active) {
       await this.webxr.stopSession();
+      this._stopXRRenderLoop();
       this.scene3d.setSurfaceReticlePose(null);
       $('btn-place-anchor')?.classList.add('hidden');
       $('btn-webxr')?.classList.remove('active');
@@ -1204,6 +1285,7 @@ export class ARCombatGame {
         $('btn-place-anchor')?.classList.remove('hidden');
       },
       onEnd: () => {
+        this._stopXRRenderLoop();
         this.scene3d.setSurfaceReticlePose(null);
         $('btn-place-anchor')?.classList.add('hidden');
         $('btn-webxr')?.classList.remove('active');
@@ -1217,6 +1299,7 @@ export class ARCombatGame {
       return 'cancelled';
     }
     if (ok === true) {
+      this._startXRRenderLoop();
       $('btn-webxr')?.classList.add('active');
       this._updateGyroUi(true);
       this._toast('WebXR פעיל — כוון למשטח לעיגון');
@@ -2248,6 +2331,7 @@ export class ARCombatGame {
     if (this.ads) this._applyADSState(false);
     this.scene3d.setZoomTarget(1, true);
     if (this.webxr) this.webxr.stopSession();
+    this._stopXRRenderLoop();
     this.scene3d.clearAnchoredObjects();
     $('btn-place-anchor')?.classList.add('hidden');
     // v0.4.0: stop camera tracks on the round-end screen (privacy + battery). Rematch restarts it.
@@ -2389,6 +2473,6 @@ export class ARCombatGame {
     }
 
     this.scene3d.update(dt, now);
-    requestAnimationFrame(this._loop);
+    this._scheduleNextFrame();
   }
 }

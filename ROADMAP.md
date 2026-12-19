@@ -94,6 +94,12 @@
   - ביטול בקשות WebXR מתעכבות (`_sessionReqId` ב־`src/webxr.js` וקריאה בלתי-מותנית ל־`stopSession()` ביציאה לתפריט, סיום סיבוב ופתיחת סיבוב חדש ב־`src/game.js`) עם סגירה מיידית של סשן שמגיע באיחור.
   - סריאליזציה של זום חומרה (`_hwZoomInFlight` + `_pendingHwZoom` ב־`src/camera.js`) ופיצוי CSS דיגיטלי לפי `confirmedHwZoom` שאושר בפועל בלבד (ללא סטיית מעבר וללא הצטברות קריאות `applyConstraints`).
   - כפתור מסך מלא (`#btn-fullscreen` ב־HUD ו־`#btn-menu-fullscreen` בתפריט) ללשוניות דפדפן רגילות עם זיהוי תמיכה (`fullscreenEnabled` / `webkitFullscreenEnabled`) והסתרה אוטומטית בדפדפנים לא נתמכים (כגון iPhone Safari).
+- ✅ **תיקון לולאת הרינדור של WebXR (סקירת Codex שנייה ב־PR #2):**
+  - בזמן סשן `immersive-ar` פעיל, ה־tick, ה־hit-test והרינדור מונעים מ־`renderer.setAnimationLoop((time, xrFrame) => …)` (שעון הפריימים של סשן ה־XR), ו־`webxr.processXRFrame(xrFrame)` נקרא ישירות מתוך ה־callback. הוסרה לולאת `session.requestAnimationFrame` הנפרדת ב־`src/webxr.js`.
+  - `window.requestAnimationFrame` מושהה בזמן הסשן (עם `_rafId` למניעת שרשראות כפולות), ובסיום הסשן (`stopSession()`, אירוע `end`, יציאה/סיום סיבוב) נקראים `setAnimationLoop(null)` ו־`renderer.xr.enabled = false`, והלולאה הרגילה חוזרת.
+  - בזמן הצגה ב־XR הרינדור מתבצע ישירות (`renderer.render`) ללא post-processing.
+- 🟡 **WebXR כבוי כברירת מחדל עד אימות במכשיר Android עם ARCore:** הפעלה ניסיונית רק עם `?webxr=1` או דרך המתג "WebXR ניסיוני (Android ARCore)" בהגדרות (כבוי כברירת מחדל). ללא opt-in, `#btn-webxr` מוסתר ו־`toggleWebXR()` לא פותח סשן.
+- ✅ **בדיקות חדשות ב־`tests/v06-ar.mjs`:** התנהגות default-off גם כש־`immersive-ar` נתמך, opt-in דרך URL ודרך המתג, ורינדור דרך לולאת XR בזמן ש־`window.requestAnimationFrame` מוקפא (מונה רינדור עולה, הסמן מתעדכן, האובייקט המעוגן מוצג), וחזרה ללולאה הרגילה ביציאה. בדיקות ה־WebXR הקיימות הורצו עם `?webxr=1`.
 - ✅ **בדיקות אוטומטיות (`tests/v06-ar.mjs`) ותוצאות לפני/אחרי:**
   - סחיפת Yaw בסיבוב סימולציה של 60 שניות (`0.08°/s` + רעש): `5.127°` ← **`0.049°`** (-99.0%).
   - רעידת Yaw/Pitch RMS: `0.297° / 0.255°` ← **`0.027° / 0.021°`** (-91%).

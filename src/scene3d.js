@@ -207,6 +207,7 @@ export class Scene3D {
   constructor(canvas) {
     this.canvas = canvas;
     this.renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'high-performance' });
+    this.renderCount = 0;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.setClearColor(0x000000, 0);
@@ -754,6 +755,8 @@ export class Scene3D {
       p.mesh.scale.setScalar(Math.max(0.05, p.life * 1.4));
     }
 
+    // WebXR: render straight to the XR framebuffer while presenting (no post-processing pass).
     this.renderer.render(this.scene, this.camera);
+    this.renderCount = (this.renderCount || 0) + 1;
   }
 }

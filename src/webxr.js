@@ -22,7 +22,6 @@ export class WebXRController {
     this.lastError = null;
     this._onSurfacePose = null;
     this._onEnd = null;
-    this._rafId = 0;
     this._nextAnchorId = 1;
     // Monotonic request generation: every startSession() and every stopSession() bumps it.
     this._sessionReqId = 0;
@@ -139,15 +138,9 @@ export class WebXRController {
         if (this.session === session) this._handleSessionEnd();
       });
 
-      if (typeof session.requestAnimationFrame === 'function') {
-        const onFrame = (time, frame) => {
-          if (!this.active || this.session !== session || reqId !== this._sessionReqId) return;
-          this.processXRFrame(frame);
-          this._rafId = session.requestAnimationFrame(onFrame);
-        };
-        this._rafId = session.requestAnimationFrame(onFrame);
-      }
-
+      // No separate session.requestAnimationFrame loop: while the session is active the game drives
+      // hit-testing + rendering from renderer.setAnimationLoop((time, xrFrame) => ...),
+      // which follows the XR session frame clock even when window.requestAnimationFrame is paused.
       return true;
     } catch (err) {
       if (reqId !== this._sessionReqId) {

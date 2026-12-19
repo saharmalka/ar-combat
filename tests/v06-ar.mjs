@@ -34,7 +34,7 @@ const PROFILES = [
   { name: 'Android Chrome (portrait 412x915)', startVp: { width: 915, height: 412 }, testVp: { width: 412, height: 915 }, orient: 0, ua: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36' },
 ];
 
-const summary = { profiles: {}, webxrSupported: null, webxrFallback: null, webxrDelayedCancel: null, hwZoom: null, hwZoomDelayed: null, fullscreen: null, cameraLifecycleRegression: null };
+const summary = { profiles: {}, webxrSupported: null, webxrFallback: null, webxrDelayedCancel: null, hwZoom: null, hwZoomDelayed: null, fullscreen: null, cameraLifecycleRegression: null, webxrDefaultOff: null, xrRenderLoop: null };
 
 try {
   // 1) Calibration, drift, recenter & zoom/overlay alignment across all 4 mobile profiles
@@ -49,7 +49,7 @@ try {
     const page = await ctx.newPage();
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
-    await page.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page.goto(BASE + '?nosw&webxr=1', { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(300);
     await page.check('#chk-demo');
     await page.click('#mode-group [data-mode="coop"]');
@@ -255,6 +255,17 @@ try {
         }
       };
       window.__fireXRHitFrame = (pos) => {
+        // v0.6 review fix: XR frames are delivered through renderer.setAnimationLoop (Three.js XR loop),
+        // not a separate session.requestAnimationFrame loop.
+        const loopCb = window.__game && window.__game.scene3d.renderer.__xrLoopCb;
+        if (!rafCb && typeof loopCb === 'function') {
+          const hit = {
+            getPose: () => ({ transform: { position: pos, orientation: { x: 0, y: 0, z: 0, w: 1 } } }),
+            createAnchor: async () => ({ id: 'native-1' })
+          };
+          loopCb(performance.now(), { getHitTestResults: () => [hit] });
+          return true;
+        }
         if (!rafCb) return false;
         const hit = {
           getPose: () => ({ transform: { position: pos, orientation: { x: 0, y: 0, z: 0, w: 1 } } }),
@@ -278,8 +289,20 @@ try {
       });
     });
 
+    await ctx.addInitScript(() => {
+      // Record the XR animation loop callback registered on the renderer.
+      const hook = () => {
+        const g = window.__game;
+        if (!g || !g.scene3d || g.scene3d.renderer.__hooked) return;
+        const r = g.scene3d.renderer;
+        r.__hooked = true;
+        const orig = r.setAnimationLoop.bind(r);
+        r.setAnimationLoop = (cb) => { r.__xrLoopCb = cb; if (cb === null) orig(null); };
+      };
+      setInterval(hook, 20);
+    });
     const page = await ctx.newPage();
-    await page.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page.goto(BASE + '?nosw&webxr=1', { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(350);
     await page.check('#chk-demo');
     await page.click('#mode-group [data-mode="coop"]');
@@ -336,7 +359,7 @@ try {
       try { Object.defineProperty(navigator, 'xr', { configurable: true, value: undefined }); } catch {}
     });
     const page = await ctx.newPage();
-    await page.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page.goto(BASE + '?nosw&webxr=1', { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(300);
     await page.check('#chk-demo');
     await page.click('#mode-group [data-mode="coop"]');
@@ -389,7 +412,7 @@ try {
     });
 
     const page = await ctx.newPage();
-    await page.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page.goto(BASE + '?nosw&webxr=1', { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(300);
 
     const hwRes = await page.evaluate(async () => {
@@ -456,7 +479,7 @@ try {
     });
 
     const page = await ctx.newPage();
-    await page.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page.goto(BASE + '?nosw&webxr=1', { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(300);
     await page.check('#chk-demo');
     await page.click('#mode-group [data-mode="coop"]');
@@ -548,7 +571,7 @@ try {
     });
 
     const page = await ctx.newPage();
-    await page.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page.goto(BASE + '?nosw&webxr=1', { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(300);
 
     const zRes = await page.evaluate(async () => {
@@ -633,7 +656,7 @@ try {
       };
     });
     const page = await ctx.newPage();
-    await page.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page.goto(BASE + '?nosw&webxr=1', { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(300);
 
     const menuFsVisible = await page.evaluate(() => !document.getElementById('btn-menu-fullscreen').classList.contains('hidden'));
@@ -677,7 +700,7 @@ try {
       Object.defineProperty(document, 'webkitFullscreenEnabled', { configurable: true, get: () => false });
     });
     const page2 = await ctx2.newPage();
-    await page2.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page2.goto(BASE + '?nosw&webxr=1', { waitUntil: 'domcontentloaded' });
     await page2.waitForTimeout(300);
     const unsupported = await page2.evaluate(async () => ({
       hudHidden: document.getElementById('btn-fullscreen').classList.contains('hidden'),
@@ -690,6 +713,259 @@ try {
     await ctx2.close();
 
     summary.fullscreen = { entered, exited, unsupported };
+  }
+
+  // 8) WebXR default-off (opt-in via ?webxr=1 or experimental settings toggle) even when immersive-ar is supported
+  {
+    const mkCtx = async () => {
+      const ctx = await browser.newContext({
+        viewport: { width: 915, height: 412 },
+        userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36',
+        hasTouch: true, isMobile: true, deviceScaleFactor: 1
+      });
+      await ctx.addInitScript(() => {
+        window.__xrRequests = 0;
+        try { localStorage.removeItem('ar_combat_webxr_experimental'); } catch {}
+        Object.defineProperty(navigator, 'xr', {
+          configurable: true,
+          value: {
+            isSessionSupported: async (mode) => mode === 'immersive-ar',
+            requestSession: async () => { window.__xrRequests += 1; throw new Error('should not be requested when disabled'); }
+          }
+        });
+      });
+      return ctx;
+    };
+    const ctx = await mkCtx();
+    const page = await ctx.newPage();
+    await page.goto(BASE + '?nosw', { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(350);
+    await page.check('#chk-demo');
+    await page.click('#mode-group [data-mode="coop"]');
+    await page.click('#btn-solo');
+    await page.evaluate(() => window.__game.scene3d.readyPromise);
+    await page.waitForFunction(() => window.__game.combatLive, { timeout: 15000 });
+    const def = await page.evaluate(async () => {
+      const g = window.__game;
+      const supported = await g.webxr.checkSupport();
+      const ret = await g.toggleWebXR();
+      return {
+        supported,
+        optIn: g.webxrOptIn,
+        btnHidden: document.getElementById('btn-webxr').classList.contains('hidden'),
+        ret,
+        requests: window.__xrRequests,
+        active: g.webxr.active,
+        toggleChecked: document.getElementById('chk-webxr-exp')?.checked,
+      };
+    });
+    assert.equal(def.supported, true, 'mock device reports immersive-ar support');
+    assert.equal(def.optIn, false, 'WebXR must be off by default');
+    assert.equal(def.btnHidden, true, '#btn-webxr must stay hidden by default');
+    assert.equal(def.ret, false);
+    assert.equal(def.requests, 0, 'toggleWebXR must not start immersive-ar when not opted in');
+    assert.equal(def.active, false);
+    assert.equal(def.toggleChecked, false);
+
+    // Experimental settings toggle opts in (and persists), and disables again
+    const optIn = await page.evaluate(async () => {
+      const g = window.__game;
+      g.setWebXROptIn(true);
+      await new Promise((r) => setTimeout(r, 60));
+      return {
+        btnHidden: document.getElementById('btn-webxr').classList.contains('hidden'),
+        stored: localStorage.getItem('ar_combat_webxr_experimental'),
+      };
+    });
+    assert.equal(optIn.btnHidden, false, 'settings toggle ON should reveal #btn-webxr on supported devices');
+    assert.equal(optIn.stored, 'true');
+    const optOut = await page.evaluate(async () => {
+      window.__game.setWebXROptIn(false);
+      await new Promise((r) => setTimeout(r, 60));
+      return { btnHidden: document.getElementById('btn-webxr').classList.contains('hidden'), stored: localStorage.getItem('ar_combat_webxr_experimental') };
+    });
+    assert.equal(optOut.btnHidden, true);
+    assert.equal(optOut.stored, 'false');
+    await ctx.close();
+
+    // ?webxr=1 opts in
+    const ctx2 = await mkCtx();
+    const page2 = await ctx2.newPage();
+    await page2.goto(BASE + '?nosw&webxr=1', { waitUntil: 'domcontentloaded' });
+    await page2.waitForTimeout(350);
+    await page2.check('#chk-demo');
+    await page2.click('#mode-group [data-mode="coop"]');
+    await page2.click('#btn-solo');
+    await page2.evaluate(() => window.__game.scene3d.readyPromise);
+    await page2.waitForFunction(() => window.__game.combatLive, { timeout: 15000 });
+    const urlOpt = await page2.evaluate(() => ({ optIn: window.__game.webxrOptIn, btnHidden: document.getElementById('btn-webxr').classList.contains('hidden') }));
+    assert.equal(urlOpt.optIn, true, '?webxr=1 must opt in');
+    assert.equal(urlOpt.btnHidden, false, '?webxr=1 on supported device shows #btn-webxr');
+    await ctx2.close();
+    summary.webxrDefaultOff = { def, optIn, optOut, urlOpt };
+  }
+
+  // 9) XR render loop independence from window.requestAnimationFrame (?webxr=1)
+  {
+    const ctx = await browser.newContext({
+      viewport: { width: 915, height: 412 },
+      userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36',
+      hasTouch: true, isMobile: true, deviceScaleFactor: 1
+    });
+    await ctx.addInitScript(() => {
+      const listeners = new Map();
+      window.__sessionRafCalls = 0;
+      const mockSession = {
+        addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+        removeEventListener(ev, fn) { const a = listeners.get(ev) || []; const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); },
+        requestReferenceSpace: async (type) => ({ type }),
+        requestHitTestSource: async () => ({ cancel() {} }),
+        requestAnimationFrame() { window.__sessionRafCalls += 1; return 1; },
+        cancelAnimationFrame() {},
+        async end() { for (const fn of (listeners.get('end') || [])) fn(); }
+      };
+      window.__endMockXR = () => mockSession.end();
+      Object.defineProperty(navigator, 'xr', {
+        configurable: true,
+        value: {
+          isSessionSupported: async (mode) => mode === 'immersive-ar',
+          requestSession: async (mode) => { if (mode !== 'immersive-ar') throw new Error('unsupported'); return mockSession; }
+        }
+      });
+
+      // Capture renderer.setAnimationLoop callbacks
+      window.__setLoopCalls = [];
+      const patch = () => {
+        const proto = window.THREE_WebGLRendererProto;
+        return proto;
+      };
+      void patch;
+      window.__installLoopSpy = (renderer) => {
+        if (renderer.__spy) return;
+        renderer.__spy = true;
+        const orig = renderer.setAnimationLoop.bind(renderer);
+        renderer.setAnimationLoop = (cb) => {
+          window.__setLoopCalls.push(cb === null ? 'null' : 'cb');
+          window.__xrLoopCb = cb;
+          // Emulate Three.js: when a callback is set, it would be driven by the XR session clock.
+          // Do NOT auto-run it; the test drives frames manually.
+          if (cb === null) orig(null);
+        };
+      };
+
+      // Ability to freeze window.requestAnimationFrame (immersive mode may pause it)
+      const realRaf = window.requestAnimationFrame.bind(window);
+      window.__rafPaused = false;
+      window.__rafPending = [];
+      window.requestAnimationFrame = (cb) => {
+        if (window.__rafPaused) { window.__rafPending.push(cb); return -1; }
+        return realRaf(cb);
+      };
+      window.__resumeRaf = () => {
+        window.__rafPaused = false;
+        const pending = window.__rafPending.splice(0);
+        for (const cb of pending) realRaf(cb);
+      };
+    });
+
+    const page = await ctx.newPage();
+    await page.goto(BASE + '?nosw&webxr=1', { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(350);
+    await page.check('#chk-demo');
+    await page.click('#mode-group [data-mode="coop"]');
+    await page.click('#btn-solo');
+    await page.evaluate(() => window.__game.scene3d.readyPromise);
+    await page.waitForFunction(() => window.__game.combatLive, { timeout: 15000 });
+
+    await page.evaluate(() => window.__installLoopSpy(window.__game.scene3d.renderer));
+    await page.click('#btn-webxr');
+    await page.waitForTimeout(200);
+
+    const started = await page.evaluate(() => ({
+      active: window.__game.webxr.active,
+      calls: [...window.__setLoopCalls],
+      hasCb: typeof window.__xrLoopCb === 'function',
+      xrLoopActive: window.__game._xrLoopActive,
+      sessionRafCalls: window.__sessionRafCalls,
+    }));
+    assert.equal(started.active, true);
+    assert.ok(started.calls.includes('cb'), 'renderer.setAnimationLoop must be registered with a callback when XR starts');
+    assert.equal(started.hasCb, true);
+    assert.equal(started.xrLoopActive, true);
+    assert.equal(started.sessionRafCalls, 0, 'webxr.js must not run its own session.requestAnimationFrame loop');
+
+    // Pause window.requestAnimationFrame and drive frames ONLY via the XR loop callback
+    const driven = await page.evaluate(async () => {
+      const g = window.__game;
+      window.__rafPaused = true;
+      await new Promise((r) => setTimeout(r, 120));
+      const r0 = g.scene3d.renderCount;
+      const pose = { x: 0.4, y: -0.6, z: -2.2 };
+      const hit = { getPose: () => ({ transform: { position: pose, orientation: { x: 0, y: 0, z: 0, w: 1 } } }), createAnchor: async () => ({ id: 'n1' }) };
+      const xrFrame = { getHitTestResults: () => [hit] };
+      let t = performance.now();
+      for (let i = 0; i < 5; i++) { t += 16.7; window.__xrLoopCb(t, xrFrame); }
+      const r1 = g.scene3d.renderCount;
+      const reticle = g.scene3d.surfaceReticle;
+      return {
+        rendersWhilePaused: r1 - r0,
+        reticleVisible: reticle.visible,
+        reticlePos: { x: reticle.position.x, y: reticle.position.y, z: reticle.position.z },
+      };
+    });
+    assert.ok(driven.rendersWhilePaused >= 5, `scene must keep rendering via XR loop while window rAF is paused, got ${driven.rendersWhilePaused}`);
+    assert.equal(driven.reticleVisible, true, 'surface reticle must update from XR frames while window rAF is paused');
+    assert.ok(Math.abs(driven.reticlePos.x - 0.4) < 1e-6 && Math.abs(driven.reticlePos.z + 2.2) < 1e-6);
+
+    await page.click('#btn-place-anchor');
+    const anchored = await page.evaluate(() => {
+      const g = window.__game;
+      const r0 = g.scene3d.renderCount;
+      let t = performance.now();
+      for (let i = 0; i < 3; i++) { t += 16.7; window.__xrLoopCb(t, null); }
+      const objs = g.scene3d.getAnchoredObjects();
+      const rec = objs[0] ? g.scene3d.anchoredObjects.get(objs[0].id) : null;
+      return { count: objs.length, visible: !!(rec && rec.group.visible && rec.group.parent === g.scene3d.arAnchorRoot), renders: g.scene3d.renderCount - r0 };
+    });
+    assert.equal(anchored.count, 1);
+    assert.equal(anchored.visible, true, 'anchored object must be in the scene and visible');
+    assert.ok(anchored.renders >= 3);
+
+    // Exit XR via session end event -> setAnimationLoop(null), normal rAF loop resumes
+    const exited = await page.evaluate(async () => {
+      const g = window.__game;
+      await window.__game.webxr.stopSession();
+      await new Promise((r) => setTimeout(r, 30));
+      const calls = [...window.__setLoopCalls];
+      const xrLoopActive = g._xrLoopActive;
+      const xrEnabled = g.scene3d.renderer.xr.enabled;
+      window.__resumeRaf();
+      const r0 = g.scene3d.renderCount;
+      await new Promise((r) => setTimeout(r, 1500));
+      const r1 = g.scene3d.renderCount;
+      // count frames over another window to ensure a single chain (not runaway duplicates)
+      const r2 = g.scene3d.renderCount;
+      await new Promise((r) => setTimeout(r, 1500));
+      return {
+        endedWithNull: calls[calls.length - 1] === 'null',
+        xrLoopActive,
+        xrEnabled,
+        status: g.webxr.getStatus(),
+        resumedRenders: r1 - r0,
+        secondWindowRenders: g.scene3d.renderCount - r2,
+        rafPaused: window.__rafPaused,
+      };
+    });
+    assert.equal(exited.endedWithNull, true, 'renderer.setAnimationLoop(null) must be called on XR session end');
+    assert.equal(exited.xrLoopActive, false);
+    assert.equal(exited.xrEnabled, false, 'renderer.xr.enabled must be disabled after XR end');
+    assert.equal(exited.status.active, false);
+    assert.equal(exited.status.trackingMode, 'gyro');
+    assert.ok(exited.resumedRenders > 0, 'normal window rAF render loop must resume after XR exit');
+    assert.ok(exited.secondWindowRenders > 0, 'normal loop must keep rendering after XR exit');
+    assert.ok(exited.secondWindowRenders <= exited.resumedRenders * 2 + 2, 'normal loop must resume as a single rAF chain (no duplicate chains)');
+    summary.xrRenderLoop = { started, driven, anchored, exited };
+    await ctx.close();
   }
 
   console.log('V06_AR_SUMMARY:', JSON.stringify(summary, null, 2));
