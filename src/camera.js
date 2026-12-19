@@ -5,10 +5,26 @@ export class CameraFeed {
     this.active = false;
     this.zoom = 1;
     this.lastError = null; // null | 'demo' | 'denied' | 'unavailable'
+    // v0.5.0 review fix: monotonic request generation. Every start() and every stop()
+    // (exit to menu, round end, new round) bumps it, invalidating in-flight getUserMedia calls.
+    this._reqId = 0;
+  }
+
+  /** Invalidate any in-flight camera request without touching the current stream. */
+  cancelPending() {
+    this._reqId += 1;
+  }
+
+  _stopTracks(stream) {
+    if (!stream) return;
+    try {
+      for (const t of stream.getTracks()) { try { t.stop(); } catch {} }
+    } catch {}
   }
 
   async start(forceDemo = false) {
-    this.stop();
+    this.stop(); // also bumps _reqId
+    const reqId = this._reqId;
     if (forceDemo) {
       this.active = false;
       this.lastError = 'demo';
@@ -21,8 +37,9 @@ export class CameraFeed {
       this.video.style.display = 'none';
       return false;
     }
+    let stream = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
           width: { ideal: 1280 },
@@ -30,16 +47,40 @@ export class CameraFeed {
         },
         audio: false
       });
+      if (reqId !== this._reqId) {
+        // Superseded / cancelled while waiting: release the late stream immediately.
+        this._stopTracks(stream);
+        return 'cancelled';
+      }
       this.stream = stream;
       this.video.srcObject = stream;
       this.video.setAttribute('playsinline', 'true');
       this.video.muted = true;
       await this.video.play();
+      if (reqId !== this._reqId) {
+        this._stopTracks(stream);
+        if (this.stream === stream) {
+          this.stream = null;
+          this.video.srcObject = null;
+          this.video.style.display = 'none';
+          this.active = false;
+        }
+        return 'cancelled';
+      }
       this.video.style.display = 'block';
       this.active = true;
       this.lastError = null;
       return true;
     } catch (err) {
+      if (reqId !== this._reqId) {
+        // Cancelled request: never report a stale denial.
+        this._stopTracks(stream);
+        if (this.stream === stream && stream) {
+          this.stream = null;
+          this.video.srcObject = null;
+        }
+        return 'cancelled';
+      }
       this.active = false;
       const name = err?.name || '';
       const msg = String(err?.message || '').toLowerCase();
@@ -54,8 +95,9 @@ export class CameraFeed {
   }
 
   stop() {
+    this._reqId += 1; // cancel any pending getUserMedia (initial start or retry)
     if (this.stream) {
-      for (const t of this.stream.getTracks()) t.stop();
+      this._stopTracks(this.stream);
       this.stream = null;
     }
     this.video.srcObject = null;

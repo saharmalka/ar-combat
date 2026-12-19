@@ -109,6 +109,7 @@ try {
         hasGuestBadge: txt.includes('אורח'),
         hasConnected: txt.includes('מחובר'),
         hasReady: txt.includes('מוכן'),
+        guestHasReady: document.getElementById('lobby-players').textContent.includes('מוכן'),
         startVisible: !document.getElementById('btn-start-match').classList.contains('hidden')
       };
     });
@@ -120,7 +121,9 @@ try {
     assert.equal(lobbyCheck.hasHostBadge, true);
     assert.equal(lobbyCheck.hasGuestBadge, true);
     assert.equal(lobbyCheck.hasConnected, true);
-    assert.equal(lobbyCheck.hasReady, true);
+    assert.equal(lobbyCheck.hasReady, false, 'lobby must not show "מוכן" before the Ready phase');
+    const guestLobbyReady = await g.page.evaluate(() => document.getElementById('lobby-players').textContent.includes('מוכן'));
+    assert.equal(guestLobbyReady, false, 'guest lobby must not show "מוכן"');
     assert.equal(lobbyCheck.startVisible, true);
     assert.equal(guestLobbyWait.startHidden, true);
     assert.equal(guestLobbyWait.waitVisible, true);
@@ -341,6 +344,160 @@ try {
 
     results.reducedMotionAndCoop = { osRm, coopResults };
     await ctx.close();
+  }
+
+  // ===== 5. Ready screen statuses strictly follow readyPlayers (host + guest) =====
+  {
+    const h = await newPage();
+    // Guest: hold auto-ready so the guest stays 'not ready' until the test releases it.
+    const g = await newPage();
+    await h.page.fill('#inp-name', 'מארח');
+    await g.page.fill('#inp-name', 'אורח');
+    await g.page.check('#chk-demo');
+    await g.page.evaluate(() => { window.__game._markLocalReady = () => {}; });
+    await h.page.check('#chk-demo');
+    await h.page.click('#btn-create-room');
+    await h.page.waitForSelector('#lobby-room:not(.hidden)');
+    const code = (await h.page.textContent('#lobby-code')).trim();
+    await g.page.fill('#inp-room-code', code);
+    await g.page.click('#btn-join-room');
+    await g.page.waitForSelector('#lobby-room:not(.hidden)');
+    await h.page.waitForFunction(() => document.querySelectorAll('#lobby-players .lobby-player-item').length === 2, { timeout: 6000 });
+
+    await h.page.click('#btn-start-match');
+    await h.page.waitForFunction(() => window.__game.localReady === true && window.__game.readyPlayers.size === 1, undefined, { timeout: 25000 });
+    await g.page.waitForSelector('#ready-overlay:not(.hidden)', { timeout: 8000 });
+    await sleep(600);
+    const readReady = (page) => page.evaluate(() => ({
+      readyIds: Array.from(window.__game.readyPlayers),
+      myId: window.__game.myId,
+      rows: Array.from(document.querySelectorAll('#ready-players .ready-player')).map((r) => r.textContent.replace(/\s+/g, ' ').trim()),
+      status: document.getElementById('ready-status')?.textContent || ''
+    }));
+    const before = { host: await readReady(h.page), guest: await readReady(g.page) };
+    const guestId = await g.page.evaluate(() => window.__game.myId);
+    assert.equal(before.host.readyIds.includes(guestId), false, 'guest not yet in readyPlayers');
+    for (const side of ['host', 'guest']) {
+      const rows = before[side].rows;
+      assert.equal(rows.length, 2, side + ' sees 2 ready rows');
+      const guestRow = rows.find((r) => r.includes('אורח'));
+      const hostRow = rows.find((r) => r.includes('מארח'));
+      assert.ok(guestRow.includes('ממתין'), side + ' should show guest as ממתין, got: ' + guestRow);
+      assert.ok(!guestRow.includes('✓ מוכן'), side + ' must not show guest מוכן before ready');
+      assert.ok(hostRow.includes('✓ מוכן'), side + ' should show host מוכן, got: ' + hostRow);
+    }
+    assert.ok(before.host.status.includes('אורח'), 'host waiting status names the waiting player: ' + before.host.status);
+
+    // Release the guest: it marks itself ready and reports to the host.
+    await g.page.evaluate(() => { delete window.__game._markLocalReady; window.__game._markLocalReady(false); });
+    await h.page.waitForFunction((id) => window.__game.readyPlayers.has(id), guestId, { timeout: 15000 });
+    await sleep(300);
+    const after = { host: await readReady(h.page), guest: await readReady(g.page) };
+    for (const side of ['host', 'guest']) {
+      const guestRow = after[side].rows.find((r) => r.includes('אורח'));
+      if (guestRow) assert.ok(guestRow.includes('✓ מוכן'), side + ' should show guest מוכן after ready, got: ' + guestRow);
+    }
+    results.readyPlayersStatus = { before, after };
+    await h.ctx.close();
+    await g.ctx.close();
+  }
+
+  // ===== 6. Delayed camera request cancelled on exit to menu / round end =====
+  {
+    const deferredCamScript = () => {
+      window.__gumCalls = 0;
+      window.__lateTracks = [];
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: {
+          getUserMedia: () => {
+            window.__gumCalls++;
+            if (window.__gumCalls === 1) {
+              return Promise.reject(Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' }));
+            }
+            return new Promise((resolve, reject) => {
+              window.__resolveGum = resolve;
+              window.__rejectGum = reject;
+            });
+          }
+        }
+      });
+      window.__makeFakeStream = () => {
+        const track = { kind: 'video', stopped: false, stop() { this.stopped = true; }, addEventListener() {}, removeEventListener() {} };
+        window.__lateTracks.push(track);
+        return { getTracks: () => [track], getVideoTracks: () => [track], getAudioTracks: () => [], addEventListener() {}, removeEventListener() {} };
+      };
+    };
+
+    for (const exitMode of ['menu', 'roundEnd']) {
+      const { ctx, page } = await newPage(OPTS, deferredCamScript);
+      await page.click('#btn-solo');
+      await page.waitForSelector('#cam-denied-banner:not(.hidden)', { timeout: 8000 });
+      await page.click('#btn-retry-cam');
+      await page.waitForFunction(() => window.__gumCalls === 2 && typeof window.__resolveGum === 'function', { timeout: 5000 });
+
+      if (exitMode === 'menu') {
+        await page.click('#btn-exit');
+        await page.waitForFunction(() => window.__game.state === 'menu', { timeout: 5000 });
+      } else {
+        await page.evaluate(() => window.__game._showRoundEnd());
+        await page.waitForFunction(() => window.__game.state === 'ended', { timeout: 5000 });
+      }
+
+      await page.evaluate(() => window.__resolveGum(window.__makeFakeStream()));
+      await sleep(400);
+      const r = await page.evaluate(() => ({
+        tracks: window.__lateTracks.length,
+        allStopped: window.__lateTracks.length > 0 && window.__lateTracks.every((t) => t.stopped),
+        srcObjectNull: document.getElementById('cam-video').srcObject === null,
+        videoHidden: document.getElementById('cam-video').style.display === 'none',
+        active: window.__game.cameraFeed.active,
+        state: window.__game.state,
+        menuVisible: !document.getElementById('menu-screen').classList.contains('hidden'),
+        deniedBannerVisible: !document.getElementById('cam-denied-banner').classList.contains('hidden'),
+        readyOverlayVisible: !document.getElementById('ready-overlay').classList.contains('hidden')
+      }));
+      assert.equal(r.tracks, 1, exitMode + ': late stream delivered');
+      assert.equal(r.allStopped, true, exitMode + ': late-arriving tracks must be stopped');
+      assert.equal(r.srcObjectNull, true, exitMode + ': video.srcObject must stay null');
+      assert.equal(r.active, false, exitMode + ': camera must not become active');
+      if (exitMode === 'menu') {
+        assert.equal(r.state, 'menu');
+        assert.equal(r.menuVisible, true);
+        assert.equal(r.readyOverlayVisible, false);
+      } else {
+        assert.equal(r.state, 'ended');
+      }
+      results['lateCameraCancel_' + exitMode] = r;
+
+      // Late rejection after cancellation must not show a stale denied banner.
+      await ctx.close();
+    }
+
+    // Late rejection after exit: no stale denied banner on the menu
+    {
+      const { ctx, page } = await newPage(OPTS, deferredCamScript);
+      await page.click('#btn-solo');
+      await page.waitForSelector('#cam-denied-banner:not(.hidden)', { timeout: 8000 });
+      await page.click('#btn-retry-cam');
+      await page.waitForFunction(() => window.__gumCalls === 2, { timeout: 5000 });
+      await page.click('#btn-exit');
+      await page.waitForFunction(() => window.__game.state === 'menu', { timeout: 5000 });
+      await page.evaluate(() => {
+        window.__game.cameraFeed.lastError = null;
+        window.__rejectGum(Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' }));
+      });
+      await sleep(300);
+      const r = await page.evaluate(() => ({
+        lastError: window.__game.cameraFeed.lastError,
+        state: window.__game.state,
+        readyOverlayVisible: !document.getElementById('ready-overlay').classList.contains('hidden')
+      }));
+      assert.equal(r.lastError, null, 'late rejection after cancel must not set denied');
+      assert.equal(r.readyOverlayVisible, false);
+      results.lateCameraRejectAfterExit = r;
+      await ctx.close();
+    }
   }
 
   assert.equal(errors.length, 0, 'page errors: ' + errors.join('; '));

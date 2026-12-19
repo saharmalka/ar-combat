@@ -341,6 +341,12 @@ export class ARCombatGame {
         retryCamBtn.disabled = true;
         retryCamBtn.textContent = '⏳ מנסה שוב...';
         const ok = await this.cameraFeed.start(false);
+        if (ok === 'cancelled') {
+          // Round was left / ended / restarted while waiting: do not touch state or banners.
+          retryCamBtn.disabled = false;
+          retryCamBtn.textContent = '↻ נסה להפעיל מצלמה שוב';
+          return;
+        }
         this.inDemoMode = !ok;
         this.scene3d.setDemoMode(this.inDemoMode);
         $('demo-aim-pad').classList.toggle('hidden', !this.inDemoMode);
@@ -545,8 +551,9 @@ export class ARCombatGame {
           <span class="role-badge ${isHost ? 'host' : 'guest'}">${isHost ? '★ מארח' : '● אורח'}</span>
         </div>
         <div class="lp-badges">
-          <span class="status-badge connected">● מחובר</span>
-          <span class="status-badge ready">✓ מוכן</span>
+          ${p.connected === false
+            ? '<span class="status-badge disconnected">✕ מנותק</span>'
+            : '<span class="status-badge connected">● מחובר</span>'}
           <span><i class="swatch-dot" style="background:${sw.hex}"></i>${sw.label}</span>
         </div>`;
       el.appendChild(row);
@@ -616,6 +623,7 @@ export class ARCombatGame {
     this._matchStartedAt = performance.now();
 
     const camOk = await this.cameraFeed.start(this.forceDemo);
+    if (camOk === 'cancelled') return; // exited / ended / superseded while the camera request was pending
     this.inDemoMode = !camOk;
     this.scene3d.setDemoMode(this.inDemoMode);
     $('demo-aim-pad').classList.toggle('hidden', !this.inDemoMode);
@@ -762,7 +770,7 @@ export class ARCombatGame {
     el.innerHTML = Array.from(this.players.values()).map((p) => {
       const rdy = this.readyPlayers.has(p.id);
       const isHost = Boolean(p.isHost || (this.hostId && p.id === this.hostId));
-      return `<div class="ready-player ${rdy ? 'ok' : ''}"><span>${this._esc(p.name)}${p.id === this.myId ? ' (אתה)' : ''}${isHost ? ' ★' : ''}</span><span>${rdy ? '✓ מוכן' : '⏳ טוען...'}</span></div>`;
+      return `<div class="ready-player ${rdy ? 'ok' : ''}"><span>${this._esc(p.name)}${p.id === this.myId ? ' (אתה)' : ''}${isHost ? ' ★' : ''}</span><span>${rdy ? '✓ מוכן' : '⏳ ממתין...'}</span></div>`;
     }).join('');
   }
 
@@ -957,6 +965,7 @@ export class ARCombatGame {
     if (!this.cameraFeed.active && !this.forceDemo) {
       if (status) status.textContent = 'מפעיל מצלמה לכיול...';
       const ok = await this.cameraFeed.start(false);
+      if (ok === 'cancelled') return;
       startedHere = ok;
     }
     const video = $('cam-video');
