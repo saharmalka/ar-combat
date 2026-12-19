@@ -6,6 +6,7 @@ import { WeaponRig } from './weapons3d.js';
 import { PickupManager } from './pickups3d.js';
 import { createWeaponMaterials } from './pbrTextures.js';
 import { BASE_FOV } from './config.js';
+import { computeAlignedFov } from './camera.js';
 
 function makeGridTexture(bg, line, accent) {
   const c = document.createElement('canvas');
@@ -206,6 +207,7 @@ export class Scene3D {
   constructor(canvas) {
     this.canvas = canvas;
     this.renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'high-performance' });
+    this.renderCount = 0;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.setClearColor(0x000000, 0);
@@ -305,7 +307,36 @@ export class Scene3D {
     this.tracerGeo = new THREE.CylinderGeometry(0.012, 0.006, 1.0, 6);
     this.tracerGeo.rotateX(Math.PI / 2);
 
+    // v0.6.0: Synchronized camera zoom <-> 3D FOV alignment & WebXR surface anchoring
+    this.baseCameraVFov = BASE_FOV;
+    this.currentZoom = 1;
+    this.targetZoom = 1;
+    this.videoW = 1280;
+    this.videoH = 720;
+    this.cameraOverlayAligned = false;
+    this.onZoomFrame = null;
     this.targetFov = BASE_FOV;
+    this.camera.fov = this.targetFov;
+    this.camera.updateProjectionMatrix();
+
+    // WebXR surface placement reticle & persistent anchored 3D objects
+    this.arAnchorRoot = new THREE.Group();
+    this.scene.add(this.arAnchorRoot);
+    this.anchoredObjects = new Map();
+    const retGroup = new THREE.Group();
+    const retRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.11, 0.145, 32).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x22e6b8, side: THREE.DoubleSide, transparent: true, opacity: 0.92 })
+    );
+    const retDot = new THREE.Mesh(
+      new THREE.CircleGeometry(0.025, 16).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, transparent: true, opacity: 0.95 })
+    );
+    retGroup.add(retRing, retDot);
+    retGroup.visible = false;
+    this.surfaceReticle = retGroup;
+    this.arAnchorRoot.add(this.surfaceReticle);
+
     this.demoVisible = false;
     this.glowFlashes = [];
     this.readyPromise = Promise.all([this.hdriPromise, this.weapons.readyPromise]);
@@ -325,10 +356,107 @@ export class Scene3D {
     this.pickups.setBloomEnabled(high);
   }
 
+  getAlignedFov(zoom = this.currentZoom) {
+    const w = window.innerWidth || 1;
+    const h = window.innerHeight || 1;
+    if (!this.cameraOverlayAligned) {
+      const z = Math.max(1, Number(zoom) || 1);
+      return Math.max(8, Math.min(110, 2 * Math.atan(Math.tan((this.baseCameraVFov * Math.PI / 180) / 2) / z) * (180 / Math.PI)));
+    }
+    return computeAlignedFov(this.baseCameraVFov, zoom, this.videoW, this.videoH, w, h);
+  }
+
+  syncOverlayDimensions(videoW, videoH, aligned = this.cameraOverlayAligned) {
+    this.cameraOverlayAligned = !!aligned;
+    if (videoW > 0 && videoH > 0) {
+      this.videoW = videoW;
+      this.videoH = videoH;
+    }
+    if (this.cameraOverlayAligned) {
+      this.targetFov = this.getAlignedFov(this.targetZoom);
+      this.camera.fov = this.getAlignedFov(this.currentZoom);
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  setZoomTarget(zoom, immediate = false, demoFovOverride = null) {
+    const z = Math.max(1, Math.min(4, Number(zoom) || 1));
+    this.targetZoom = z;
+    this.targetFov = (!this.cameraOverlayAligned && demoFovOverride !== null)
+      ? demoFovOverride
+      : this.getAlignedFov(z);
+    if (immediate) {
+      this.currentZoom = z;
+      this.camera.fov = this.targetFov;
+      this.camera.updateProjectionMatrix();
+      if (this.onZoomFrame) this.onZoomFrame(this.currentZoom);
+    }
+  }
+
+  setSurfaceReticlePose(pose) {
+    if (!pose || !pose.position) {
+      this.surfaceReticle.visible = false;
+      return;
+    }
+    this.surfaceReticle.visible = true;
+    this.surfaceReticle.position.set(pose.position.x, pose.position.y, pose.position.z);
+    if (pose.orientation) {
+      this.surfaceReticle.quaternion.set(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w);
+    }
+  }
+
+  addAnchoredObject(anchor) {
+    if (!anchor || !anchor.position) return null;
+    const group = new THREE.Group();
+    const base = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.16, 0.2, 0.05, 16),
+      new THREE.MeshStandardMaterial({ color: 0x1d2a3a, metalness: 0.7, roughness: 0.3 })
+    );
+    base.position.y = 0.025;
+    const core = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.12, 0),
+      new THREE.MeshStandardMaterial({ color: 0x22e6b8, emissive: 0x0c7a62, emissiveIntensity: 0.9, metalness: 0.3, roughness: 0.2 })
+    );
+    core.position.y = 0.24;
+    const halo = new THREE.Mesh(
+      new THREE.RingGeometry(0.18, 0.21, 24).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x22e6b8, side: THREE.DoubleSide, transparent: true, opacity: 0.8 })
+    );
+    halo.position.y = 0.01;
+    group.add(base, core, halo);
+    group.position.set(anchor.position.x, anchor.position.y, anchor.position.z);
+    if (anchor.orientation) {
+      group.quaternion.set(anchor.orientation.x, anchor.orientation.y, anchor.orientation.z, anchor.orientation.w);
+    }
+    this.arAnchorRoot.add(group);
+    const rec = { id: anchor.id, group, core, anchor };
+    this.anchoredObjects.set(anchor.id, rec);
+    return rec;
+  }
+
+  clearAnchoredObjects() {
+    for (const rec of this.anchoredObjects.values()) {
+      this.arAnchorRoot.remove(rec.group);
+    }
+    this.anchoredObjects.clear();
+    this.surfaceReticle.visible = false;
+  }
+
+  getAnchoredObjects() {
+    return Array.from(this.anchoredObjects.values()).map((r) => ({
+      id: r.id,
+      position: { x: r.group.position.x, y: r.group.position.y, z: r.group.position.z },
+    }));
+  }
+
   resize() {
     const w = window.innerWidth;
     const h = window.innerHeight;
     this.camera.aspect = w / Math.max(1, h);
+    if (this.cameraOverlayAligned) {
+      this.targetFov = this.getAlignedFov(this.targetZoom);
+      this.camera.fov = this.getAlignedFov(this.currentZoom);
+    }
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
   }
@@ -528,9 +656,25 @@ export class Scene3D {
   }
 
   update(dt, now) {
-    if (Math.abs(this.camera.fov - this.targetFov) > 0.05) {
-      this.camera.fov += (this.targetFov - this.camera.fov) * Math.min(1, dt * 12);
+    if (Math.abs(this.currentZoom - this.targetZoom) > 0.002) {
+      this.currentZoom += (this.targetZoom - this.currentZoom) * Math.min(1, dt * 14);
+      if (Math.abs(this.currentZoom - this.targetZoom) <= 0.002) this.currentZoom = this.targetZoom;
+      if (this.cameraOverlayAligned) {
+        this.camera.fov = this.getAlignedFov(this.currentZoom);
+        this.targetFov = this.getAlignedFov(this.targetZoom);
+      } else {
+        this.camera.fov += (this.targetFov - this.camera.fov) * Math.min(1, dt * 14);
+      }
       this.camera.updateProjectionMatrix();
+      if (this.onZoomFrame) this.onZoomFrame(this.currentZoom);
+    } else if (Math.abs(this.camera.fov - this.targetFov) > 0.05) {
+      this.camera.fov += (this.targetFov - this.camera.fov) * Math.min(1, dt * 14);
+      this.camera.updateProjectionMatrix();
+    }
+
+    for (const rec of this.anchoredObjects.values()) {
+      rec.core.rotation.y += dt * 1.8;
+      rec.core.position.y = 0.24 + Math.sin(now * 0.004) * 0.03;
     }
 
     this.weapons.update(dt);
@@ -611,6 +755,8 @@ export class Scene3D {
       p.mesh.scale.setScalar(Math.max(0.05, p.life * 1.4));
     }
 
+    // WebXR: render straight to the XR framebuffer while presenting (no post-processing pass).
     this.renderer.render(this.scene, this.camera);
+    this.renderCount = (this.renderCount || 0) + 1;
   }
 }

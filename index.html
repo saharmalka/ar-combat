@@ -46,7 +46,7 @@
     <div class="scope-tag" dir="ltr">M24 • 2.5×</div>
   </div>
 
-  <!-- High-Contrast Tactical HUD (v0.5.0) -->
+  <!-- High-Contrast Tactical HUD (v0.6.0) -->
   <div id="hud" class="hidden">
     <!-- Top Floating Edge-Pinned Status Strip (keeps center viewport wide open) -->
     <header class="hud-top">
@@ -84,6 +84,7 @@
           <span id="ammo-low-tag" class="state-chip warn hidden">⚠ טען</span>
         </div>
         <button id="btn-scoreboard" class="hud-mini-btn" type="button" title="לוח תוצאות">📊 לוח</button>
+        <button id="btn-fullscreen" class="hud-mini-btn hidden" type="button" title="מסך מלא" aria-label="מסך מלא">⛶</button>
         <button id="btn-hud-settings" class="hud-mini-btn" type="button" title="הגדרות תצוגה ונגישות" aria-label="הגדרות">⚙</button>
         <button id="btn-exit" class="hud-mini-btn danger-btn" type="button" title="חזרה לתפריט" aria-label="תפריט">✕</button>
       </div>
@@ -194,6 +195,18 @@
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="12" y1="2" x2="12" y2="6" stroke="currentColor" stroke-width="1.8"/><line x1="12" y1="18" x2="12" y2="22" stroke="currentColor" stroke-width="1.8"/><line x1="2" y1="12" x2="6" y2="12" stroke="currentColor" stroke-width="1.8"/><line x1="18" y1="12" x2="22" y2="12" stroke="currentColor" stroke-width="1.8"/></svg>
         <span>מרכז</span>
       </button>
+      <button id="btn-zoom" class="hud-circle sm" type="button" title="זום מצלמה ותצוגה">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="16" y1="16" x2="21" y2="21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><line x1="8" y1="11" x2="14" y2="11" stroke="currentColor" stroke-width="1.8"/><line x1="11" y1="8" x2="11" y2="14" stroke="currentColor" stroke-width="1.8"/></svg>
+        <span id="btn-zoom-lbl" class="mono">1×</span>
+      </button>
+      <button id="btn-webxr" class="hud-circle sm hidden" type="button" title="עיגון משטח WebXR">
+        <svg viewBox="0 0 24 24"><polygon points="12,3 21,8 12,13 3,8" fill="none" stroke="currentColor" stroke-width="1.7"/><polyline points="3,12 12,17 21,12" fill="none" stroke="currentColor" stroke-width="1.7"/><polyline points="3,16 12,21 21,16" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
+        <span id="btn-webxr-lbl">AR</span>
+      </button>
+      <button id="btn-place-anchor" class="hud-circle sm hidden" type="button" title="עגן אובייקט למשטח">
+        <svg viewBox="0 0 24 24"><path d="M12 3v14M7 12l5 5 5-5M5 20h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>עגן</span>
+      </button>
       <!-- Optional Aim Pad ONLY visible in no-camera demo mode -->
       <div id="demo-aim-pad" class="demo-pad hidden" aria-label="כיוון במצב הדגמה">
         <button type="button" data-aim="up" aria-label="למעלה">▲</button>
@@ -303,7 +316,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1>AR COMBAT</h1>
-              <span id="app-version" class="brand-ver mono">v0.5.0</span>
+              <span id="app-version" class="brand-ver mono">v0.6.0</span>
             </div>
             <span class="brand-sub">קרב מצלמה במציאות רבודה</span>
           </div>
@@ -317,6 +330,7 @@
             <span class="step-sep">‹</span>
             <span class="step">3. מוכנות</span>
           </div>
+          <button id="btn-menu-fullscreen" class="btn-outline sm hidden" type="button" title="מסך מלא" aria-label="מסך מלא">⛶ מסך מלא</button>
           <button id="btn-menu-settings" class="btn-outline sm" type="button" title="הגדרות תצוגה, ידיים ונגישות">⚙ תצוגה ונגישות</button>
         </div>
       </header>
@@ -470,6 +484,13 @@
           <span>
             <strong>הפחתת תנועה, הבהובים ורעידות</strong>
             <small>מקפיא רקע מונפש ומחליף הבזקי פגיעה בחיווי שקט</small>
+          </span>
+        </label>
+        <label class="toggle-row settings-toggle" id="webxr-exp-row">
+          <input type="checkbox" id="chk-webxr-exp" />
+          <span>
+            <strong>WebXR ניסיוני (Android ARCore)</strong>
+            <small>עיגון אובייקטים למשטח אמיתי — כבוי כברירת מחדל עד אימות במכשיר פיזי</small>
           </span>
         </label>
       </div>

@@ -8,6 +8,7 @@ import { Scene3D } from './scene3d.js';
 import { CameraFeed } from './camera.js';
 import { PersonDetector, classifyShirtColorDetailed } from './aiDetector.js';
 import { InputController, needsMotionPermission } from './input.js';
+import { WebXRController } from './webxr.js';
 import { NetManager } from './net.js';
 
 export const APP_VERSION = 'v0.5.0';
@@ -91,6 +92,19 @@ export class ARCombatGame {
   constructor() {
     this.scene3d = new Scene3D($('gl-canvas'));
     this.cameraFeed = new CameraFeed($('cam-video'));
+    this.webxr = new WebXRController();
+    this.userZoom = 1;
+    this.ZOOM_STEPS = [1, 1.5, 2, 3];
+    // v0.6.0: Lock video zoom and 3D camera FOV to the exact same frame
+    this.scene3d.onZoomFrame = (z) => this.cameraFeed.setZoom(z);
+    const camEl = $('cam-video');
+    if (camEl) {
+      camEl.addEventListener('loadedmetadata', () => {
+        if (camEl.videoWidth > 0 && camEl.videoHeight > 0) {
+          this.scene3d.syncOverlayDimensions(camEl.videoWidth, camEl.videoHeight, true);
+        }
+      });
+    }
     this.detector = new PersonDetector((st, txt) => this._updateAiBadge(st, txt));
     // v0.4.0: map detector (full video frame) boxes onto the visible object-fit:cover + zoomed view
     this.detector.setViewMapper(() => {
@@ -176,9 +190,15 @@ export class ARCombatGame {
     this._checkOrientation();
     window.addEventListener('resize', () => this._checkOrientation());
 
+    // WebXR render loop state (v0.6 review fix): while an immersive-ar session is active,
+    // frames are driven by renderer.setAnimationLoop instead of window.requestAnimationFrame.
+    this._rafId = 0;
+    this._xrLoopActive = false;
+    this.xrFrameCount = 0;
+
     this.lastFrame = performance.now();
     this._loop = this._loop.bind(this);
-    requestAnimationFrame(this._loop);
+    this._scheduleNextFrame();
   }
 
   _resetAmmo() {
@@ -383,6 +403,16 @@ export class ARCombatGame {
     $('btn-weapon').onclick = () => { sound.unlock(); this.cycleWeapon(); };
     $('btn-ads').onclick = () => { sound.unlock(); this.toggleADS(); };
     $('btn-recenter').onclick = () => { this.input.recenter(); this._toast('הכיוון אופס למרכז'); };
+    const btnZoom = $('btn-zoom');
+    if (btnZoom) btnZoom.onclick = () => { sound.unlock(); this.cycleZoom(); };
+    const btnWebxr = $('btn-webxr');
+    if (btnWebxr) btnWebxr.onclick = () => { sound.unlock(); this.toggleWebXR(); };
+    const btnPlace = $('btn-place-anchor');
+    if (btnPlace) btnPlace.onclick = () => { sound.unlock(); this.placeSurfaceAnchor(); };
+    // WebXR surface anchoring is experimental and OFF by default until verified on a physical Android ARCore device.
+    // Opt-in: ?webxr=1 URL parameter, or the "WebXR ניסיוני (Android ARCore)" toggle in Settings.
+    this._initWebXROptIn();
+    this._initFullscreen();
     $('btn-enable-gyro').onclick = () => {
       this._requestMotionFromGesture();
       sound.unlock();
@@ -573,6 +603,11 @@ export class ARCombatGame {
   }
 
   async _startMatch(overrideDurSec = null) {
+    if (this.webxr) this.webxr.stopSession();
+    this._stopXRRenderLoop();
+    this.scene3d.clearAnchoredObjects();
+    $('btn-place-anchor')?.classList.add('hidden');
+    $('btn-webxr')?.classList.remove('active');
     this.state = 'playing';
     $('menu-screen').classList.add('hidden');
     $('hud').classList.remove('hidden');
@@ -901,7 +936,10 @@ export class ARCombatGame {
 
     if (this.state === 'playing') {
       status.classList.remove('hidden');
-      if (recent) { status.classList.remove('warn'); $('gyro-status-text').textContent = 'ג׳ירוסקופ פעיל'; }
+      if (this.webxr && this.webxr.active) {
+        status.classList.remove('warn');
+        $('gyro-status-text').textContent = this.webxr.surfaceDetected ? 'WebXR • משטח מזוהה' : 'WebXR • סורק משטח...';
+      } else if (recent) { status.classList.remove('warn'); $('gyro-status-text').textContent = 'ג׳ירוסקופ פעיל'; }
       else if (fallback) { status.classList.remove('warn'); $('gyro-status-text').textContent = 'חיישני תנועה (גיבוי)'; }
       else { status.classList.add('warn'); $('gyro-status-text').textContent = 'ג׳ירוסקופ כבוי • גרור לכיוון'; }
     } else {
@@ -1057,7 +1095,14 @@ export class ARCombatGame {
     this.combatLive = false;
     $('ready-overlay')?.classList.add('hidden');
     this.firing = false;
+    this.userZoom = 1;
+    this._updateZoomUi();
     this._applyADSState(false);
+    this.scene3d.setZoomTarget(1, true);
+    if (this.webxr) this.webxr.stopSession();
+    this._stopXRRenderLoop();
+    this.scene3d.clearAnchoredObjects();
+    $('btn-place-anchor')?.classList.add('hidden');
     this.cameraFeed.stop();
     this.scene3d.setDemoMode(false);
     this.scene3d.clearEnemies();
@@ -1114,8 +1159,248 @@ export class ARCombatGame {
     $('sniper-scope').classList.toggle('hidden', !useScope);
     $('crosshair').classList.toggle('hidden', hideCrosshair);
     this.scene3d.weapons.setADS(active, useScope);
-    this.scene3d.setTargetFov(active ? cfg.adsFov : BASE_FOV);
-    this.cameraFeed.setZoom(active ? cfg.videoZoom : 1);
+    const totalZoom = Math.min(4, (this.userZoom || 1) * (active ? cfg.videoZoom : 1));
+    const dims = this.cameraFeed.getVideoDimensions();
+    const useAligned = this.cameraFeed.active || this.scene3d.cameraOverlayAligned;
+    this.scene3d.syncOverlayDimensions(dims.videoW, dims.videoH, useAligned);
+    const demoFov = (!useAligned && (this.userZoom || 1) <= 1.01) ? (active ? cfg.adsFov : BASE_FOV) : null;
+    this.scene3d.setZoomTarget(totalZoom, false, demoFov);
+  }
+
+  _updateZoomUi() {
+    const lbl = $('btn-zoom-lbl');
+    if (lbl) lbl.textContent = `${Number.isInteger(this.userZoom) ? this.userZoom : this.userZoom.toFixed(1)}×`;
+    $('btn-zoom')?.classList.toggle('active', this.userZoom > 1.01);
+  }
+
+  setUserZoom(scale, immediate = false) {
+    const z = Math.max(1, Math.min(4, Number(scale) || 1));
+    this.userZoom = z;
+    this._updateZoomUi();
+    const cfg = WEAPONS[this.weaponId];
+    const totalZoom = Math.min(4, z * (this.ads && cfg ? cfg.videoZoom : 1));
+    const dims = this.cameraFeed.getVideoDimensions();
+    const useAligned = this.cameraFeed.active || this.scene3d.cameraOverlayAligned;
+    this.scene3d.syncOverlayDimensions(dims.videoW, dims.videoH, useAligned);
+    const demoFov = (!useAligned && z <= 1.01) ? (this.ads && cfg ? cfg.adsFov : BASE_FOV) : null;
+    this.scene3d.setZoomTarget(totalZoom, immediate, demoFov);
+  }
+
+  cycleZoom() {
+    const idx = this.ZOOM_STEPS.findIndex((v) => Math.abs(v - this.userZoom) < 0.05);
+    const next = this.ZOOM_STEPS[(idx + 1) % this.ZOOM_STEPS.length];
+    this.setUserZoom(next, false);
+    this._toast(`זום ${Number.isInteger(next) ? next : next.toFixed(1)}×`);
+  }
+
+  _readWebXROptIn() {
+    let fromUrl = false;
+    try { fromUrl = new URLSearchParams(window.location.search).get('webxr') === '1'; } catch {}
+    let fromSetting = false;
+    try { fromSetting = localStorage.getItem('ar_combat_webxr_experimental') === 'true'; } catch {}
+    return fromUrl || fromSetting;
+  }
+
+  _initWebXROptIn() {
+    this.webxrOptIn = this._readWebXROptIn();
+    const chk = $('chk-webxr-exp');
+    if (chk) {
+      chk.checked = this.webxrOptIn;
+      chk.onchange = () => this.setWebXROptIn(chk.checked);
+    }
+    this._refreshWebXRButton();
+  }
+
+  setWebXROptIn(enabled) {
+    this.webxrOptIn = !!enabled;
+    try { localStorage.setItem('ar_combat_webxr_experimental', this.webxrOptIn ? 'true' : 'false'); } catch {}
+    const chk = $('chk-webxr-exp');
+    if (chk) chk.checked = this.webxrOptIn;
+    if (!this.webxrOptIn && this.webxr) { this.webxr.stopSession(); this._stopXRRenderLoop(); }
+    this._refreshWebXRButton();
+  }
+
+  _refreshWebXRButton() {
+    const b = $('btn-webxr');
+    if (!b) return;
+    if (!this.webxrOptIn) { b.classList.add('hidden'); return; }
+    this.webxr.checkSupport().then((ok) => {
+      b.classList.toggle('hidden', !(ok && this.webxrOptIn));
+    });
+  }
+
+  _scheduleNextFrame() {
+    if (this._xrLoopActive || this._rafId) return; // XR loop drives frames; never stack rAF chains
+    this._rafId = window.requestAnimationFrame((t) => {
+      this._rafId = 0;
+      this._loop(t);
+    });
+  }
+
+  /** Switch frame driving to the Three.js XR animation loop bound to the session frame clock. */
+  _startXRRenderLoop() {
+    if (this._xrLoopActive) return;
+    this._xrLoopActive = true;
+    if (this._rafId) { window.cancelAnimationFrame(this._rafId); this._rafId = 0; }
+    const renderer = this.scene3d.renderer;
+    renderer.xr.enabled = true;
+    renderer.setAnimationLoop((time, xrFrame) => {
+      if (!this._xrLoopActive) return;
+      this.xrFrameCount += 1;
+      if (xrFrame) this.webxr.processXRFrame(xrFrame);
+      this._loop(time);
+    });
+  }
+
+  /** Leave the XR animation loop and cleanly resume the normal window rAF loop (single chain). */
+  _stopXRRenderLoop() {
+    const renderer = this.scene3d.renderer;
+    try { renderer.setAnimationLoop(null); } catch {}
+    try { renderer.xr.enabled = false; } catch {}
+    if (!this._xrLoopActive) return;
+    this._xrLoopActive = false;
+    this._scheduleNextFrame();
+  }
+
+  async toggleWebXR() {
+    if (!this.webxrOptIn) {
+      $('btn-webxr')?.classList.add('hidden');
+      return false;
+    }
+    if (this.webxr.active) {
+      await this.webxr.stopSession();
+      this._stopXRRenderLoop();
+      this.scene3d.setSurfaceReticlePose(null);
+      $('btn-place-anchor')?.classList.add('hidden');
+      $('btn-webxr')?.classList.remove('active');
+      this._updateGyroUi(true);
+      this._toast('חזרה למצב ג׳ירוסקופ AR');
+      return false;
+    }
+    const ok = await this.webxr.startSession({
+      renderer: this.scene3d.renderer,
+      domOverlayRoot: $('hud'),
+      onSurfacePose: (pose) => {
+        this.scene3d.setSurfaceReticlePose(pose);
+        $('btn-place-anchor')?.classList.remove('hidden');
+      },
+      onEnd: () => {
+        this._stopXRRenderLoop();
+        this.scene3d.setSurfaceReticlePose(null);
+        $('btn-place-anchor')?.classList.add('hidden');
+        $('btn-webxr')?.classList.remove('active');
+        this._updateGyroUi(true);
+      }
+    });
+    if (ok === 'cancelled') {
+      $('btn-webxr')?.classList.remove('active');
+      $('btn-place-anchor')?.classList.add('hidden');
+      this._updateGyroUi(true);
+      return 'cancelled';
+    }
+    if (ok === true) {
+      this._startXRRenderLoop();
+      $('btn-webxr')?.classList.add('active');
+      this._updateGyroUi(true);
+      this._toast('WebXR פעיל — כוון למשטח לעיגון');
+      return true;
+    }
+    this._updateGyroUi(true);
+    this._toast('WebXR לא נתמך — ממשיך במצב ג׳ירוסקופ');
+    return false;
+  }
+
+  async placeSurfaceAnchor() {
+    const anchor = await this.webxr.placeAnchor();
+    if (!anchor) {
+      this._toast('לא זוהה משטח לעיגון עדיין');
+      return null;
+    }
+    this.scene3d.addAnchoredObject(anchor);
+    this._toast(`אובייקט עוגן למשטח (#${this.webxr.anchors.length})`);
+    return anchor;
+  }
+
+  getARDiagnostics() {
+    return {
+      input: this.input.getCalibrationStats(),
+      zoom: {
+        userZoom: this.userZoom,
+        effectiveZoom: Number(this.scene3d.currentZoom.toFixed(3)),
+        targetZoom: Number(this.scene3d.targetZoom.toFixed(3)),
+        videoZoom: Number(this.cameraFeed.zoom.toFixed(3)),
+        hardwareZoom: Number(this.cameraFeed.hardwareZoom.toFixed(3)),
+        digitalZoom: Number(this.cameraFeed.digitalZoom.toFixed(3)),
+        cameraFovDeg: Number(this.scene3d.camera.fov.toFixed(3)),
+        targetFovDeg: Number(this.scene3d.targetFov.toFixed(3)),
+      },
+      webxr: this.webxr.getStatus(),
+      anchors: this.scene3d.getAnchoredObjects(),
+    };
+  }
+
+  _isFullscreenSupported() {
+    const doc = document;
+    const root = doc.documentElement;
+    const enabled = Boolean(doc.fullscreenEnabled || doc.webkitFullscreenEnabled);
+    const hasReq = Boolean(root && (typeof root.requestFullscreen === 'function' || typeof root.webkitRequestFullscreen === 'function'));
+    return enabled && hasReq;
+  }
+
+  _isFullscreenActive() {
+    return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  }
+
+  _syncFullscreenUi() {
+    const supported = this._isFullscreenSupported();
+    const active = supported && this._isFullscreenActive();
+    const hudBtn = $('btn-fullscreen');
+    const menuBtn = $('btn-menu-fullscreen');
+    if (hudBtn) {
+      hudBtn.classList.toggle('hidden', !supported);
+      hudBtn.classList.toggle('active', active);
+      hudBtn.setAttribute('aria-label', active ? 'צא ממסך מלא' : 'מסך מלא');
+      hudBtn.title = active ? 'צא ממסך מלא' : 'מסך מלא';
+      hudBtn.textContent = active ? '⤢' : '⛶';
+    }
+    if (menuBtn) {
+      menuBtn.classList.toggle('hidden', !supported);
+      menuBtn.classList.toggle('active', active);
+      menuBtn.setAttribute('aria-label', active ? 'צא ממסך מלא' : 'מסך מלא');
+      menuBtn.title = active ? 'צא ממסך מלא' : 'מסך מלא';
+      menuBtn.textContent = active ? '⤢ צא ממסך מלא' : '⛶ מסך מלא';
+    }
+  }
+
+  _initFullscreen() {
+    this._syncFullscreenUi();
+    const onToggle = () => { sound.unlock(); this.toggleFullscreen(); };
+    const hudBtn = $('btn-fullscreen');
+    const menuBtn = $('btn-menu-fullscreen');
+    if (hudBtn) hudBtn.onclick = onToggle;
+    if (menuBtn) menuBtn.onclick = onToggle;
+    const onFsChange = () => this._syncFullscreenUi();
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+  }
+
+  async toggleFullscreen() {
+    if (!this._isFullscreenSupported()) return false;
+    try {
+      if (this._isFullscreenActive()) {
+        if (typeof document.exitFullscreen === 'function') await document.exitFullscreen();
+        else if (typeof document.webkitExitFullscreen === 'function') await document.webkitExitFullscreen();
+      } else {
+        const root = document.documentElement;
+        if (typeof root.requestFullscreen === 'function') await root.requestFullscreen();
+        else if (typeof root.webkitRequestFullscreen === 'function') await root.webkitRequestFullscreen();
+      }
+      this._syncFullscreenUi();
+      return this._isFullscreenActive();
+    } catch {
+      this._syncFullscreenUi();
+      return false;
+    }
   }
 
   startFire() {
@@ -2041,7 +2326,14 @@ export class ARCombatGame {
     this.roundPhase = 'ended';
     this.combatLive = false;
     this.firing = false;
+    this.userZoom = 1;
+    this._updateZoomUi();
     if (this.ads) this._applyADSState(false);
+    this.scene3d.setZoomTarget(1, true);
+    if (this.webxr) this.webxr.stopSession();
+    this._stopXRRenderLoop();
+    this.scene3d.clearAnchoredObjects();
+    $('btn-place-anchor')?.classList.add('hidden');
     // v0.4.0: stop camera tracks on the round-end screen (privacy + battery). Rematch restarts it.
     this.cameraFeed.stop();
     $('ready-overlay')?.classList.add('hidden');
@@ -2181,6 +2473,6 @@ export class ARCombatGame {
     }
 
     this.scene3d.update(dt, now);
-    requestAnimationFrame(this._loop);
+    this._scheduleNextFrame();
   }
 }
