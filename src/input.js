@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 
 const DEG = Math.PI / 180;
+const RAD = 180 / Math.PI;
 const MAX_PITCH = 1.35;
 
 export function wrapAngle(a) {
@@ -37,10 +38,12 @@ export function deviceQuaternion(alphaDeg, betaDeg, gammaDeg, screenDeg, out = n
 }
 
 /**
- * Aim controller.
+ * Aim controller (v0.6.0 calibration & stability upgrade):
  *  - gyro: quaternion-based device orientation -> absolute yaw/pitch of the back camera (horizon kept level)
+ *  - velocity-adaptive low-pass smoothing (suppresses high-frequency IMU jitter while keeping fast flicks lag-free)
+ *  - stationary drift bias suppression (prevents slow compass/gyro bias from drifting unboundedly over a round)
+ *  - clean recenter() in both deviceorientation and devicemotion fallback modes (zero sway spike, resets pitch in fallback)
  *  - manual offsets: touch-drag, keyboard and demo pad (always available as fallback)
- *  - devicemotion rotationRate: fallback integration when deviceorientation never arrives
  * Exposed this.yaw / this.pitch are plain numbers (gyro + manual).
  */
 export class InputController {
@@ -67,6 +70,22 @@ export class InputController {
     this.yawOffset = null;          // absolute gyro yaw that maps to forward (0)
     this.recenterPending = true;
     this.lastAbsYaw = 0;
+    this.lastRawPitch = 0;
+
+    // v0.6.0: Adaptive smoothing & stationary drift compensation state
+    this.stabilizationEnabled = true;
+    this._yawDriftBias = 0;
+    this._pitchDriftBias = 0;
+    this._hasFiltered = false;
+    this._filteredYaw = 0;
+    this._filteredPitch = 0;
+    this._rawYawWindow = [];
+    this._rawPitchWindow = [];
+    this._lastRawRelYaw = 0;
+    this._motionYawBias = 0;
+    this._motionPitchBias = 0;
+    this.recenterCount = 0;
+    this.lastRecenterAt = 0;
 
     this.swayX = 0;
     this.swayY = 0;
@@ -87,6 +106,22 @@ export class InputController {
   _sync() {
     this.yaw = wrapAngle(this.gyroYaw + this.manualYaw);
     this.pitch = THREE.MathUtils.clamp(this.gyroPitch + this.manualPitch, -MAX_PITCH, MAX_PITCH);
+  }
+
+  _resetFilterState(yaw = 0, pitch = this.gyroPitch) {
+    this._yawDriftBias = 0;
+    this._pitchDriftBias = 0;
+    this._filteredYaw = yaw;
+    this._filteredPitch = pitch;
+    this._rawSmoothYaw = yaw;
+    this._hasFiltered = true;
+    this._rawYawWindow.length = 0;
+    this._rawPitchWindow.length = 0;
+    this._lastRawRelYaw = yaw;
+    this.prevGyroYaw = yaw;
+    this.prevGyroPitch = pitch;
+    this.swayX = 0;
+    this.swayY = 0;
   }
 
   /**
@@ -114,38 +149,128 @@ export class InputController {
     return this.orientationPermission === 'denied' && this.motionPermission !== 'granted';
   }
 
-  /** Make the current facing direction "forward" (yaw 0). Keeps manual offsets? No: resets them too. */
+  /**
+   * Make the current facing direction "forward" (yaw 0).
+   * Resets manual offsets, drift accumulator, sway spike, and (in devicemotion fallback) pitch drift too.
+   */
   recenter() {
     this.manualYaw = 0;
     this.manualPitch = 0;
     if (this.gyroActive || this.motionFallbackActive) {
       if (this.motionFallbackActive && !this.gyroActive) {
         this.gyroYaw = 0;
+        this.gyroPitch = 0;
+        this._motionYawBias = 0;
+        this._motionPitchBias = 0;
       } else {
         this.yawOffset = this.lastAbsYaw;
         this.gyroYaw = 0;
       }
+    } else {
+      this.gyroYaw = 0;
     }
     this.recenterPending = !(this.gyroActive);
+    this._resetFilterState(0, this.gyroPitch);
+    this.recenterCount += 1;
+    this.lastRecenterAt = performance.now();
     this._sync();
+  }
+
+  getCalibrationStats() {
+    return {
+      gyroActive: this.gyroActive,
+      motionFallbackActive: this.motionFallbackActive,
+      stabilizationEnabled: this.stabilizationEnabled,
+      driftCompDeg: Number((this._yawDriftBias * RAD).toFixed(3)),
+      recenterCount: this.recenterCount,
+      orientationEvents: this.orientationEvents,
+      yawDeg: Number((this.yaw * RAD).toFixed(3)),
+      pitchDeg: Number((this.pitch * RAD).toFixed(3)),
+    };
   }
 
   _applyGyroQuaternion(q) {
     this._e.setFromQuaternion(q, 'YXZ');
     const absYaw = this._e.y;
-    const pitch = this._e.x;
+    const rawPitch = THREE.MathUtils.clamp(this._e.x, -MAX_PITCH, MAX_PITCH);
     this.lastAbsYaw = absYaw;
+    this.lastRawPitch = rawPitch;
+
     if (this.yawOffset === null || this.recenterPending) {
       this.yawOffset = absYaw;
       this.recenterPending = false;
+      this.gyroYaw = 0;
+      this.gyroPitch = rawPitch;
+      this._resetFilterState(0, rawPitch);
+      this._sync();
+      return;
     }
-    const newYaw = wrapAngle(absYaw - this.yawOffset);
-    const dy = wrapAngle(newYaw - this.prevGyroYaw);
-    this.gyroYaw = newYaw;
-    this.gyroPitch = THREE.MathUtils.clamp(pitch, -MAX_PITCH, MAX_PITCH);
+
+    const rawRelYaw = wrapAngle(absYaw - this.yawOffset);
+
+    if (!this.stabilizationEnabled) {
+      const dy = wrapAngle(rawRelYaw - this.prevGyroYaw);
+      this.gyroYaw = rawRelYaw;
+      this.gyroPitch = rawPitch;
+      this.swayX = THREE.MathUtils.clamp(-dy * 0.35, -0.03, 0.03);
+      this.swayY = THREE.MathUtils.clamp((rawPitch - this.prevGyroPitch) * 0.35, -0.03, 0.03);
+      this.prevGyroYaw = rawRelYaw;
+      this.prevGyroPitch = rawPitch;
+      this._sync();
+      return;
+    }
+
+    if (!this._hasFiltered) {
+      this._resetFilterState(rawRelYaw, rawPitch);
+    }
+
+    const rawStepYaw = wrapAngle(rawRelYaw - this._lastRawRelYaw);
+    this._lastRawRelYaw = rawRelYaw;
+
+    // 1) Low-pass estimate of raw yaw (smooths zero-mean IMU jitter to detect true angular velocity)
+    const prevRawSmooth = this._rawSmoothYaw;
+    const rawDiff = wrapAngle(rawRelYaw - prevRawSmooth);
+    const smoothAlpha = Math.abs(rawDiff) >= 2.5 * DEG ? 1.0 : 0.08;
+    this._rawSmoothYaw = wrapAngle(prevRawSmooth + rawDiff * smoothAlpha);
+    const smoothStepYaw = wrapAngle(this._rawSmoothYaw - prevRawSmooth);
+
+    // 2) Zero-Velocity Update (ZUPT) stationary drift bias suppression:
+    // When both instantaneous step (< 1.4 deg) and smoothed velocity (< 0.08 deg/sample ≈ 2.4 deg/s at 30Hz)
+    // are below deliberate-turn thresholds, absorb the slow drift into _yawDriftBias.
+    const isStationary = Math.abs(rawStepYaw) < 1.4 * DEG && Math.abs(smoothStepYaw) < 0.08 * DEG;
+    if (isStationary) {
+      this._yawDriftBias = wrapAngle(this._yawDriftBias + smoothStepYaw);
+    }
+
+    const compYaw = wrapAngle(rawRelYaw - this._yawDriftBias);
+
+    // 3) Velocity-adaptive low-pass smoothing (One-Euro inspired):
+    // - Micro-jitter (<= 1.0 deg): strong attenuation (alpha = 0.14) cuts jitter RMS by ~75%
+    // - Moderate turn (1.0..3.0 deg): quadratic ramp to responsive tracking
+    // - Deliberate flick / step (>= 3.0 deg): alpha = 1.0 (zero lag)
+    const errYaw = wrapAngle(compYaw - this._filteredYaw);
+    const errPitch = rawPitch - this._filteredPitch;
+    const alphaFor = (errRad) => {
+      const low = 1.0 * DEG;
+      const high = 3.0 * DEG;
+      if (errRad <= low) return 0.14;
+      if (errRad >= high) return 1.0;
+      const t = (errRad - low) / (high - low);
+      return 0.14 + t * t * (1.0 - 0.14);
+    };
+
+    const aYaw = alphaFor(Math.abs(errYaw));
+    const aPitch = alphaFor(Math.abs(errPitch));
+
+    this._filteredYaw = wrapAngle(this._filteredYaw + errYaw * aYaw);
+    this._filteredPitch = THREE.MathUtils.clamp(this._filteredPitch + errPitch * aPitch, -MAX_PITCH, MAX_PITCH);
+
+    const dy = wrapAngle(this._filteredYaw - this.prevGyroYaw);
+    this.gyroYaw = this._filteredYaw;
+    this.gyroPitch = this._filteredPitch;
     this.swayX = THREE.MathUtils.clamp(-dy * 0.35, -0.03, 0.03);
     this.swayY = THREE.MathUtils.clamp((this.gyroPitch - this.prevGyroPitch) * 0.35, -0.03, 0.03);
-    this.prevGyroYaw = newYaw;
+    this.prevGyroYaw = this.gyroYaw;
     this.prevGyroPitch = this.gyroPitch;
     this._sync();
   }
@@ -173,7 +298,6 @@ export class InputController {
       this.lastMotionAt = now;
       if (!dt) return;
       const angle = getScreenAngle();
-      // Which device axis points up depends on how the phone is held.
       let yawRate, pitchRate;
       if (angle === 90) { yawRate = rr.alpha || 0; pitchRate = -(rr.gamma || 0); }
       else if (angle === 270) { yawRate = rr.alpha || 0; pitchRate = (rr.gamma || 0); }
@@ -181,7 +305,17 @@ export class InputController {
       else { yawRate = rr.beta || 0; pitchRate = rr.gamma || 0; }
       if (!yawRate && !pitchRate) return;
       this.motionFallbackActive = true;
-      // Turning right => alpha decreases (in landscape) => yaw negative (Three.js right turn)
+
+      // v0.6.0: Bias & deadzone suppression for rotationRate fallback
+      if (this.stabilizationEnabled) {
+        if (Math.abs(yawRate) < 0.6) this._motionYawBias += (yawRate - this._motionYawBias) * 0.08;
+        if (Math.abs(pitchRate) < 0.6) this._motionPitchBias += (pitchRate - this._motionPitchBias) * 0.08;
+        yawRate -= this._motionYawBias;
+        pitchRate -= this._motionPitchBias;
+        if (Math.abs(yawRate) < 0.25) yawRate = 0;
+        if (Math.abs(pitchRate) < 0.25) pitchRate = 0;
+      }
+
       this.gyroYaw = wrapAngle(this.gyroYaw + yawRate * DEG * dt);
       this.gyroPitch = THREE.MathUtils.clamp(this.gyroPitch + pitchRate * DEG * dt, -MAX_PITCH, MAX_PITCH);
       this._sync();
@@ -227,7 +361,11 @@ export class InputController {
       if (e.code === 'Space' && this.cb.onFireEnd) this.cb.onFireEnd();
     });
 
-    const onOrientChange = () => { this.recenterPending = true; };
+    const onOrientChange = () => {
+      this.recenterPending = true;
+      this._hasFiltered = false;
+      this._rawYawWindow.length = 0;
+    };
     window.addEventListener('orientationchange', onOrientChange);
     if (screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', onOrientChange);
   }

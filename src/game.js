@@ -8,6 +8,7 @@ import { Scene3D } from './scene3d.js';
 import { CameraFeed } from './camera.js';
 import { PersonDetector, classifyShirtColorDetailed } from './aiDetector.js';
 import { InputController, needsMotionPermission } from './input.js';
+import { WebXRController } from './webxr.js';
 import { NetManager } from './net.js';
 
 export const APP_VERSION = 'v0.5.0';
@@ -91,6 +92,19 @@ export class ARCombatGame {
   constructor() {
     this.scene3d = new Scene3D($('gl-canvas'));
     this.cameraFeed = new CameraFeed($('cam-video'));
+    this.webxr = new WebXRController();
+    this.userZoom = 1;
+    this.ZOOM_STEPS = [1, 1.5, 2, 3];
+    // v0.6.0: Lock video zoom and 3D camera FOV to the exact same frame
+    this.scene3d.onZoomFrame = (z) => this.cameraFeed.setZoom(z);
+    const camEl = $('cam-video');
+    if (camEl) {
+      camEl.addEventListener('loadedmetadata', () => {
+        if (camEl.videoWidth > 0 && camEl.videoHeight > 0) {
+          this.scene3d.syncOverlayDimensions(camEl.videoWidth, camEl.videoHeight, true);
+        }
+      });
+    }
     this.detector = new PersonDetector((st, txt) => this._updateAiBadge(st, txt));
     // v0.4.0: map detector (full video frame) boxes onto the visible object-fit:cover + zoomed view
     this.detector.setViewMapper(() => {
@@ -383,6 +397,16 @@ export class ARCombatGame {
     $('btn-weapon').onclick = () => { sound.unlock(); this.cycleWeapon(); };
     $('btn-ads').onclick = () => { sound.unlock(); this.toggleADS(); };
     $('btn-recenter').onclick = () => { this.input.recenter(); this._toast('הכיוון אופס למרכז'); };
+    const btnZoom = $('btn-zoom');
+    if (btnZoom) btnZoom.onclick = () => { sound.unlock(); this.cycleZoom(); };
+    const btnWebxr = $('btn-webxr');
+    if (btnWebxr) btnWebxr.onclick = () => { sound.unlock(); this.toggleWebXR(); };
+    const btnPlace = $('btn-place-anchor');
+    if (btnPlace) btnPlace.onclick = () => { sound.unlock(); this.placeSurfaceAnchor(); };
+    this.webxr.checkSupport().then((ok) => {
+      const b = $('btn-webxr');
+      if (b) b.classList.toggle('hidden', !ok);
+    });
     $('btn-enable-gyro').onclick = () => {
       this._requestMotionFromGesture();
       sound.unlock();
@@ -901,7 +925,10 @@ export class ARCombatGame {
 
     if (this.state === 'playing') {
       status.classList.remove('hidden');
-      if (recent) { status.classList.remove('warn'); $('gyro-status-text').textContent = 'ג׳ירוסקופ פעיל'; }
+      if (this.webxr && this.webxr.active) {
+        status.classList.remove('warn');
+        $('gyro-status-text').textContent = this.webxr.surfaceDetected ? 'WebXR • משטח מזוהה' : 'WebXR • סורק משטח...';
+      } else if (recent) { status.classList.remove('warn'); $('gyro-status-text').textContent = 'ג׳ירוסקופ פעיל'; }
       else if (fallback) { status.classList.remove('warn'); $('gyro-status-text').textContent = 'חיישני תנועה (גיבוי)'; }
       else { status.classList.add('warn'); $('gyro-status-text').textContent = 'ג׳ירוסקופ כבוי • גרור לכיוון'; }
     } else {
@@ -1057,7 +1084,13 @@ export class ARCombatGame {
     this.combatLive = false;
     $('ready-overlay')?.classList.add('hidden');
     this.firing = false;
+    this.userZoom = 1;
+    this._updateZoomUi();
     this._applyADSState(false);
+    this.scene3d.setZoomTarget(1, true);
+    if (this.webxr && this.webxr.active) this.webxr.stopSession();
+    this.scene3d.clearAnchoredObjects();
+    $('btn-place-anchor')?.classList.add('hidden');
     this.cameraFeed.stop();
     this.scene3d.setDemoMode(false);
     this.scene3d.clearEnemies();
@@ -1114,8 +1147,102 @@ export class ARCombatGame {
     $('sniper-scope').classList.toggle('hidden', !useScope);
     $('crosshair').classList.toggle('hidden', hideCrosshair);
     this.scene3d.weapons.setADS(active, useScope);
-    this.scene3d.setTargetFov(active ? cfg.adsFov : BASE_FOV);
-    this.cameraFeed.setZoom(active ? cfg.videoZoom : 1);
+    const totalZoom = Math.min(4, (this.userZoom || 1) * (active ? cfg.videoZoom : 1));
+    const dims = this.cameraFeed.getVideoDimensions();
+    const useAligned = this.cameraFeed.active || this.scene3d.cameraOverlayAligned;
+    this.scene3d.syncOverlayDimensions(dims.videoW, dims.videoH, useAligned);
+    const demoFov = (!useAligned && (this.userZoom || 1) <= 1.01) ? (active ? cfg.adsFov : BASE_FOV) : null;
+    this.scene3d.setZoomTarget(totalZoom, false, demoFov);
+  }
+
+  _updateZoomUi() {
+    const lbl = $('btn-zoom-lbl');
+    if (lbl) lbl.textContent = `${Number.isInteger(this.userZoom) ? this.userZoom : this.userZoom.toFixed(1)}×`;
+    $('btn-zoom')?.classList.toggle('active', this.userZoom > 1.01);
+  }
+
+  setUserZoom(scale, immediate = false) {
+    const z = Math.max(1, Math.min(4, Number(scale) || 1));
+    this.userZoom = z;
+    this._updateZoomUi();
+    const cfg = WEAPONS[this.weaponId];
+    const totalZoom = Math.min(4, z * (this.ads && cfg ? cfg.videoZoom : 1));
+    const dims = this.cameraFeed.getVideoDimensions();
+    const useAligned = this.cameraFeed.active || this.scene3d.cameraOverlayAligned;
+    this.scene3d.syncOverlayDimensions(dims.videoW, dims.videoH, useAligned);
+    const demoFov = (!useAligned && z <= 1.01) ? (this.ads && cfg ? cfg.adsFov : BASE_FOV) : null;
+    this.scene3d.setZoomTarget(totalZoom, immediate, demoFov);
+  }
+
+  cycleZoom() {
+    const idx = this.ZOOM_STEPS.findIndex((v) => Math.abs(v - this.userZoom) < 0.05);
+    const next = this.ZOOM_STEPS[(idx + 1) % this.ZOOM_STEPS.length];
+    this.setUserZoom(next, false);
+    this._toast(`זום ${Number.isInteger(next) ? next : next.toFixed(1)}×`);
+  }
+
+  async toggleWebXR() {
+    if (this.webxr.active) {
+      await this.webxr.stopSession();
+      this.scene3d.setSurfaceReticlePose(null);
+      $('btn-place-anchor')?.classList.add('hidden');
+      $('btn-webxr')?.classList.remove('active');
+      this._updateGyroUi(true);
+      this._toast('חזרה למצב ג׳ירוסקופ AR');
+      return false;
+    }
+    const ok = await this.webxr.startSession({
+      renderer: this.scene3d.renderer,
+      domOverlayRoot: $('hud'),
+      onSurfacePose: (pose) => {
+        this.scene3d.setSurfaceReticlePose(pose);
+        $('btn-place-anchor')?.classList.remove('hidden');
+      },
+      onEnd: () => {
+        this.scene3d.setSurfaceReticlePose(null);
+        $('btn-place-anchor')?.classList.add('hidden');
+        $('btn-webxr')?.classList.remove('active');
+        this._updateGyroUi(true);
+      }
+    });
+    if (ok) {
+      $('btn-webxr')?.classList.add('active');
+      this._updateGyroUi(true);
+      this._toast('WebXR פעיל — כוון למשטח לעיגון');
+      return true;
+    }
+    this._updateGyroUi(true);
+    this._toast('WebXR לא נתמך — ממשיך במצב ג׳ירוסקופ');
+    return false;
+  }
+
+  async placeSurfaceAnchor() {
+    const anchor = await this.webxr.placeAnchor();
+    if (!anchor) {
+      this._toast('לא זוהה משטח לעיגון עדיין');
+      return null;
+    }
+    this.scene3d.addAnchoredObject(anchor);
+    this._toast(`אובייקט עוגן למשטח (#${this.webxr.anchors.length})`);
+    return anchor;
+  }
+
+  getARDiagnostics() {
+    return {
+      input: this.input.getCalibrationStats(),
+      zoom: {
+        userZoom: this.userZoom,
+        effectiveZoom: Number(this.scene3d.currentZoom.toFixed(3)),
+        targetZoom: Number(this.scene3d.targetZoom.toFixed(3)),
+        videoZoom: Number(this.cameraFeed.zoom.toFixed(3)),
+        hardwareZoom: Number(this.cameraFeed.hardwareZoom.toFixed(3)),
+        digitalZoom: Number(this.cameraFeed.digitalZoom.toFixed(3)),
+        cameraFovDeg: Number(this.scene3d.camera.fov.toFixed(3)),
+        targetFovDeg: Number(this.scene3d.targetFov.toFixed(3)),
+      },
+      webxr: this.webxr.getStatus(),
+      anchors: this.scene3d.getAnchoredObjects(),
+    };
   }
 
   startFire() {
@@ -2041,7 +2168,13 @@ export class ARCombatGame {
     this.roundPhase = 'ended';
     this.combatLive = false;
     this.firing = false;
+    this.userZoom = 1;
+    this._updateZoomUi();
     if (this.ads) this._applyADSState(false);
+    this.scene3d.setZoomTarget(1, true);
+    if (this.webxr && this.webxr.active) this.webxr.stopSession();
+    this.scene3d.clearAnchoredObjects();
+    $('btn-place-anchor')?.classList.add('hidden');
     // v0.4.0: stop camera tracks on the round-end screen (privacy + battery). Rematch restarts it.
     this.cameraFeed.stop();
     $('ready-overlay')?.classList.add('hidden');

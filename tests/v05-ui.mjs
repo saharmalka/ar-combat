@@ -64,7 +64,7 @@ try {
       hasAnimatedBg: Boolean(document.querySelector('.menu-bg .bg-radar'))
     }));
     assert.equal(menuCheck.dir, 'rtl');
-    assert.equal(menuCheck.ver, 'v0.5.0');
+    assert.equal(menuCheck.ver, 'v0.6.0');
     assert.equal(menuCheck.hasLogo, true);
     assert.ok(menuCheck.soloText.includes('אימון סולו'));
     assert.ok(menuCheck.hostText.includes('יצירת חדר'));
