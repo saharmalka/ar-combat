@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="theme-color" content="#0b0e13" />
+  <meta name="theme-color" content="#070b12" />
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" href="./icon.svg" type="image/svg+xml" />
   <title>AR Combat — קרב מצלמה ביתי</title>
@@ -46,40 +46,53 @@
     <div class="scope-tag" dir="ltr">M24 • 2.5×</div>
   </div>
 
-  <!-- Minimalist Crisp White Semi-Transparent HUD -->
+  <!-- High-Contrast Tactical HUD (v0.5.0) -->
   <div id="hud" class="hidden">
-    <!-- Top Compact Status Strip -->
+    <!-- Top Floating Edge-Pinned Status Strip (keeps center viewport wide open) -->
     <header class="hud-top">
-      <div class="hud-group hud-vitals">
-        <div class="bar-wrap" title="חיים">
-          <span class="bar-lbl">HP</span>
+      <!-- Vitals Cluster (Start / Right in RTL) -->
+      <div class="hud-cluster hud-vitals">
+        <div class="vital-row" title="חיים">
+          <span class="vital-ico hp-ico" aria-hidden="true">♥</span>
+          <span class="vital-lbl">חיים</span>
           <div class="bar-track"><div id="hp-fill" class="bar-fill hp" style="width:100%"></div></div>
-          <span id="hp-val" class="bar-num">100</span>
+          <span id="hp-val" class="bar-num mono">100</span>
+          <span id="hp-low-tag" class="state-chip danger hidden" aria-live="polite">! נמוך</span>
         </div>
-        <div class="bar-wrap" title="מגן">
-          <span class="bar-lbl">SH</span>
+        <div class="vital-row" title="מגן">
+          <span class="vital-ico sh-ico" aria-hidden="true">🛡</span>
+          <span class="vital-lbl">מגן</span>
           <div class="bar-track"><div id="sh-fill" class="bar-fill sh" style="width:100%"></div></div>
-          <span id="sh-val" class="bar-num">50</span>
+          <span id="sh-val" class="bar-num mono">50</span>
         </div>
       </div>
 
-      <div class="hud-group hud-center-info">
-        <span id="hud-timer" class="hud-pill mono">05:00</span>
-        <span id="hud-score" class="hud-pill">הריגות: <b id="kills-val">0</b></span>
-        <span id="hud-wave" class="hud-pill hidden">גל <b id="wave-val">1</b></span>
+      <!-- Compact Center Telemetry Capsule -->
+      <div class="hud-cluster hud-center-info">
+        <span id="hud-timer" class="hud-pill timer-pill mono" aria-label="זמן נותר">05:00</span>
+        <span id="hud-score" class="hud-pill">🎯 <b id="kills-val">0</b></span>
+        <span id="hud-wave" class="hud-pill wave-pill hidden">⚡ גל <b id="wave-val">1</b></span>
         <span id="hud-room" class="hud-pill hidden mono">חדר <b id="room-val">----</b></span>
         <span id="hud-ai-badge" class="hud-pill ai-badge hidden"><i class="dot"></i><span id="ai-text">AI</span></span>
       </div>
 
-      <div class="hud-group hud-ammo-actions">
-        <div class="ammo-box">
+      <!-- Weapon, Ammo & Quick Actions Cluster (End / Left in RTL) -->
+      <div class="hud-cluster hud-ammo-actions">
+        <div class="ammo-box" id="ammo-box">
           <span id="weapon-name" class="wpn-name">SCAR-L</span>
           <span class="ammo-nums mono"><b id="ammo-mag">30</b><span class="ammo-sep">/</span><span id="ammo-res">120</span></span>
+          <span id="ammo-low-tag" class="state-chip warn hidden">⚠ טען</span>
         </div>
-        <button id="btn-scoreboard" class="hud-mini-btn" title="לוח תוצאות">לוח</button>
-        <button id="btn-exit" class="hud-mini-btn" title="תפריט">✕</button>
+        <button id="btn-scoreboard" class="hud-mini-btn" type="button" title="לוח תוצאות">📊 לוח</button>
+        <button id="btn-hud-settings" class="hud-mini-btn" type="button" title="הגדרות תצוגה ונגישות" aria-label="הגדרות">⚙</button>
+        <button id="btn-exit" class="hud-mini-btn danger-btn" type="button" title="חזרה לתפריט" aria-label="תפריט">✕</button>
       </div>
     </header>
+
+    <!-- Non-blocking notice when camera permission was denied and demo fallback is active -->
+    <div id="hud-cam-notice" class="hud-cam-notice hidden" role="status">
+      <span>⚠ מצלמה חסומה — משחק במצב הדגמה</span>
+    </div>
 
     <!-- AI Target Lock Bracket + Floating Red HP Bar over detected PvP person -->
     <div id="ai-target-box" class="hidden">
@@ -94,7 +107,7 @@
     <!-- Floating Damage Numbers Container -->
     <div id="dmg-popups" aria-hidden="true"></div>
 
-    <!-- Center 4-Line Minimalist FPS Crosshair + Hitmarker + Aim-to-Pick-Up Ring -->
+    <!-- Center 4-Line Minimalist FPS Crosshair -->
     <div id="crosshair" style="--spread: 7px">
       <span class="ch-line top"></span>
       <span class="ch-line bottom"></span>
@@ -117,70 +130,98 @@
       <span id="pickup-ring-lbl" class="pickup-ring-lbl">איסוף...</span>
     </div>
 
-    <!-- v0.4.0 Ready / Loading sync + shared countdown -->
+    <!-- Unified Step 3: Ready / Loading Sync + Shared 3-2-1 Countdown -->
     <div id="ready-overlay" class="ready-overlay hidden" dir="rtl">
-      <div id="ready-panel" class="ready-panel">
+      <div id="ready-panel" class="ready-panel tactical-card">
+        <div class="flow-stepper" aria-label="שלב בתהליך">
+          <span class="step done">1. תפריט</span>
+          <span class="step-sep">‹</span>
+          <span class="step done" id="ready-step-lobby">2. לובי</span>
+          <span class="step-sep">‹</span>
+          <span class="step active">3. מוכנות</span>
+        </div>
         <h2>מתכוננים לקרב</h2>
-        <p id="ready-status" class="ready-status">מכין את המצלמה ומערכת הזיהוי...</p>
+        <p id="ready-status" class="ready-status" role="status">מכין את המצלמה ומערכת הזיהוי...</p>
+
+        <!-- Explicit Step-by-Step Loading Checklist -->
+        <div id="ready-steps" class="ready-steps">
+          <div id="step-cam" class="ready-step loading">
+            <span class="step-ico" aria-hidden="true">⏳</span>
+            <span class="step-txt">מצלמה: מפעיל...</span>
+          </div>
+          <div id="step-ai" class="ready-step loading">
+            <span class="step-ico" aria-hidden="true">⏳</span>
+            <span class="step-txt">זיהוי AI: ממתין...</span>
+          </div>
+        </div>
+
+        <!-- Camera Denied Actionable Banner -->
+        <div id="cam-denied-banner" class="cam-denied-banner hidden" role="alert">
+          <div class="cam-denied-head">⚠ הרשאת המצלמה נדחתה</div>
+          <p>המשחק ממשיך אוטומטית ב<strong>מצב הדגמה</strong> (כיוון ידני). להפעלת מצלמה, אשר גישה בהגדרות הדפדפן ונסה שוב.</p>
+          <button id="btn-retry-cam" class="btn-outline sm" type="button">↻ נסה להפעיל מצלמה שוב</button>
+        </div>
+
         <div id="ready-players" class="ready-players"></div>
+
         <div class="ready-actions">
-          <button id="btn-ready" class="btn-primary" type="button" disabled>טוען מצלמה וזיהוי...</button>
-          <button id="btn-ready-calibrate" class="btn-outline" type="button">כיול צבע חולצה</button>
+          <button id="btn-ready" class="btn-primary" type="button" disabled>⏳ טוען מצלמה וזיהוי...</button>
+          <button id="btn-ready-calibrate" class="btn-outline" type="button">🎯 כיול צבע חולצה</button>
         </div>
       </div>
-      <div id="ready-count" class="ready-count mono hidden">3</div>
+      <div id="ready-count" class="ready-count mono hidden" aria-live="assertive">3</div>
     </div>
 
     <!-- Directional / source damage alert -->
-    <div id="dmg-direction" class="dmg-direction hidden" dir="rtl"></div>
+    <div id="dmg-direction" class="dmg-direction hidden" dir="rtl" role="alert"></div>
 
     <!-- Toast Notification -->
-    <div id="hud-toast" class="hidden"></div>
+    <div id="hud-toast" class="hidden" role="status"></div>
 
     <!-- Gyro enable banner (shown if motion sensors are not delivering data) -->
     <button id="btn-enable-gyro" class="gyro-banner hidden" type="button">
-      <span class="gyro-banner-title">הפעל ג׳ירוסקופ (חיישני תנועה)</span>
+      <span class="gyro-banner-title">🧭 הפעל ג׳ירוסקופ (חיישני תנועה)</span>
       <span id="gyro-banner-sub" class="gyro-banner-sub">כדי שהרחפנים והנשקים יישארו במקום בחדר כשמסובבים את הטלפון</span>
     </button>
     <div id="gyro-status" class="gyro-status hidden"><i class="dot"></i><span id="gyro-status-text">ג׳ירוסקופ</span></div>
 
-    <!-- Damage Red Flash -->
+    <!-- Damage Red Flash (or calm static border when reduced motion is enabled) -->
     <div id="damage-flash"></div>
 
-    <!-- Bottom-Left Utility Controls -->
+    <!-- Bottom-Left Utility Controls (mirrored when left-handed mode is active) -->
     <div class="hud-bl">
-      <button id="btn-recenter" class="hud-circle sm" title="איפוס כיוון">
+      <button id="btn-recenter" class="hud-circle sm" type="button" title="איפוס כיוון">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="12" y1="2" x2="12" y2="6" stroke="currentColor" stroke-width="1.8"/><line x1="12" y1="18" x2="12" y2="22" stroke="currentColor" stroke-width="1.8"/><line x1="2" y1="12" x2="6" y2="12" stroke="currentColor" stroke-width="1.8"/><line x1="18" y1="12" x2="22" y2="12" stroke="currentColor" stroke-width="1.8"/></svg>
         <span>מרכז</span>
       </button>
       <!-- Optional Aim Pad ONLY visible in no-camera demo mode -->
       <div id="demo-aim-pad" class="demo-pad hidden" aria-label="כיוון במצב הדגמה">
-        <button data-aim="up">▲</button>
+        <button type="button" data-aim="up" aria-label="למעלה">▲</button>
         <div class="pad-mid">
-          <button data-aim="left">◀</button>
-          <button data-aim="right">▶</button>
+          <button type="button" data-aim="left" aria-label="שמאלה">◀</button>
+          <button type="button" data-aim="right" aria-label="ימינה">▶</button>
         </div>
-        <button data-aim="down">▼</button>
+        <button type="button" data-aim="down" aria-label="למטה">▼</button>
       </div>
     </div>
 
-    <!-- Bottom-Right Combat Controls -->
+    <!-- Bottom-Right Combat Controls (mirrored when left-handed mode is active) -->
     <div class="hud-br">
       <div class="br-secondary">
-        <button id="btn-ads" class="hud-circle sm" title="כוונת / זום">
+        <button id="btn-ads" class="hud-circle sm" type="button" title="כוונת / זום">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="12" r="2" fill="currentColor"/><line x1="12" y1="2" x2="12" y2="7" stroke="currentColor" stroke-width="1.7"/><line x1="12" y1="17" x2="12" y2="22" stroke="currentColor" stroke-width="1.7"/><line x1="2" y1="12" x2="7" y2="12" stroke="currentColor" stroke-width="1.7"/><line x1="17" y1="12" x2="22" y2="12" stroke="currentColor" stroke-width="1.7"/></svg>
           <span>כוונת</span>
         </button>
-        <button id="btn-reload" class="hud-circle sm" title="טעינת מחסנית">
+        <button id="btn-reload" class="hud-circle sm" type="button" title="טעינת מחסנית">
           <svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.75 10h-2.1A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z" fill="currentColor"/></svg>
           <span>טעינה</span>
         </button>
-        <button id="btn-weapon" class="hud-circle sm" title="החלפת נשק">
+        <button id="btn-weapon" class="hud-circle sm" type="button" title="החלפת נשק">
           <svg viewBox="0 0 24 24"><path d="M4 9h13l3 2-3 2H9l-1 4H5l1-4H4V9z" fill="currentColor"/></svg>
           <span id="btn-weapon-lbl">SCAR</span>
         </button>
       </div>
-      <button id="btn-fire" class="hud-circle fire" title="ירי">
+      <button id="btn-fire" class="hud-circle fire" type="button" title="ירי">
         <svg viewBox="0 0 36 36"><circle cx="18" cy="18" r="11" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="18" cy="18" r="3.5" fill="currentColor"/><line x1="18" y1="3" x2="18" y2="10" stroke="currentColor" stroke-width="2"/><line x1="18" y1="26" x2="18" y2="33" stroke="currentColor" stroke-width="2"/><line x1="3" y1="18" x2="10" y2="18" stroke="currentColor" stroke-width="2"/><line x1="26" y1="18" x2="33" y2="18" stroke="currentColor" stroke-width="2"/></svg>
         <span>ירי</span>
       </button>
@@ -188,7 +229,7 @@
 
     <!-- Respawn 5-Second Countdown Overlay -->
     <div id="respawn-overlay" class="overlay-card hidden">
-      <div class="overlay-inner">
+      <div class="overlay-inner tactical-card">
         <h2>חוסלת!</h2>
         <p id="respawn-killer">חוזר לקרב בעוד</p>
         <div id="respawn-count" class="big-count mono">5</div>
@@ -197,56 +238,156 @@
 
     <!-- Scoreboard Modal -->
     <div id="scoreboard-modal" class="overlay-card hidden">
-      <div class="overlay-inner wide">
+      <div class="overlay-inner wide tactical-card">
         <div class="modal-head">
-          <h3>לוח תוצאות</h3>
-          <button id="btn-close-sb" class="btn-ghost">סגור</button>
+          <h3>📊 לוח תוצאות</h3>
+          <button id="btn-close-sb" class="btn-ghost sm" type="button">סגור</button>
         </div>
         <table class="sb-table">
           <thead>
-            <tr><th>שחקן</th><th>חולצה</th><th>הריגות</th><th>מיתות</th><th>רצף</th></tr>
+            <tr><th>#</th><th>שחקן</th><th>חולצה</th><th>הריגות</th><th>מיתות</th><th>רצף</th></tr>
           </thead>
           <tbody id="sb-body"></tbody>
         </table>
       </div>
     </div>
 
-    <!-- Round End Winner Overlay -->
+    <!-- Mode-Aware Round End Results Overlay (v0.5.0) -->
     <div id="round-end-overlay" class="overlay-card hidden">
-      <div class="overlay-inner wide">
-        <h2>סיום סיבוב!</h2>
-        <p id="winner-text" class="winner-line"></p>
+      <div class="overlay-inner wide tactical-card results-card">
+        <div class="results-head">
+          <span id="end-mode-badge" class="mode-badge">קרב PvP</span>
+          <h2>סיום סיבוב!</h2>
+          <p id="winner-text" class="winner-line"></p>
+        </div>
+        <div id="end-summary-cards" class="summary-cards"></div>
         <table class="sb-table">
           <thead>
-            <tr><th>שחקן</th><th>חולצה</th><th>הריגות</th><th>מיתות</th><th>רצף</th></tr>
+            <tr><th>#</th><th>שחקן</th><th>חולצה</th><th>הריגות</th><th>מיתות</th><th>רצף</th></tr>
           </thead>
           <tbody id="end-sb-body"></tbody>
         </table>
-        <p id="rematch-status" class="rematch-status hidden"></p>
+        <p id="rematch-status" class="rematch-status hidden" role="status"></p>
         <div class="end-actions">
-          <button id="btn-rematch" class="btn-primary">סיבוב חדש</button>
-          <button id="btn-back-menu" class="btn-ghost">חזרה לתפריט</button>
+          <button id="btn-rematch" class="btn-primary" type="button">התחל סיבוב חדש</button>
+          <button id="btn-back-menu" class="btn-ghost" type="button">חזרה לתפריט</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- Main Menu / Lobby Screen (Landscape-optimized 2-column layout) -->
+  <!-- Unified Main Menu & Multiplayer Lobby Screen (v0.5.0) -->
   <main id="menu-screen" class="menu-screen">
+    <!-- Lightweight Tactical Animated Background (static when reduced motion is enabled) -->
+    <div class="menu-bg" aria-hidden="true">
+      <div class="bg-grid"></div>
+      <div class="bg-radar"></div>
+      <div class="bg-glow"></div>
+    </div>
+
     <div class="menu-shell">
-      <div class="menu-brand">
-        <div class="brand-title">
-          <span class="brand-dot"></span>
-          <h1>AR COMBAT</h1>
-          <span class="brand-sub">קרב מצלמה ביתי</span>
-          <span id="app-version" class="brand-ver">v0.4.0</span>
+      <!-- Brand Header with Original Custom SVG Logo -->
+      <header class="menu-brand">
+        <div class="brand-left">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <polygon points="22,2 40,12 40,32 22,42 4,32 4,12" stroke="#38d9ff" stroke-width="2" fill="rgba(56,217,255,0.1)"/>
+              <circle cx="22" cy="22" r="9" stroke="#f4f7fb" stroke-width="1.8"/>
+              <circle cx="22" cy="22" r="2.6" fill="#ff4757"/>
+              <line x1="22" y1="6" x2="22" y2="12" stroke="#38d9ff" stroke-width="2" stroke-linecap="round"/>
+              <line x1="22" y1="32" x2="22" y2="38" stroke="#38d9ff" stroke-width="2" stroke-linecap="round"/>
+              <line x1="6" y1="22" x2="12" y2="22" stroke="#38d9ff" stroke-width="2" stroke-linecap="round"/>
+              <line x1="32" y1="22" x2="38" y2="22" stroke="#38d9ff" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <div class="brand-title-row">
+              <h1>AR COMBAT</h1>
+              <span id="app-version" class="brand-ver mono">v0.5.0</span>
+            </div>
+            <span class="brand-sub">קרב מצלמה במציאות רבודה</span>
+          </div>
         </div>
-        <span class="brand-tip">כוונו לנשקים ותחמושת מרחפים בחדר לאיסוף אוטומטי</span>
-      </div>
+
+        <div class="brand-right">
+          <div class="flow-stepper compact" aria-label="שלבי כניסה למשחק">
+            <span id="step-ind-menu" class="step active">1. תפריט</span>
+            <span class="step-sep">‹</span>
+            <span id="step-ind-lobby" class="step">2. לובי</span>
+            <span class="step-sep">‹</span>
+            <span class="step">3. מוכנות</span>
+          </div>
+          <button id="btn-menu-settings" class="btn-outline sm" type="button" title="הגדרות תצוגה, ידיים ונגישות">⚙ תצוגה ונגישות</button>
+        </div>
+      </header>
 
       <div class="menu-grid">
-        <!-- Setup Column -->
-        <section class="menu-card">
+        <!-- Primary Paths / Lobby Column -->
+        <section class="menu-card tactical-card paths-card">
+          <div id="lobby-idle" class="paths-stack">
+            <div class="card-section-title">בחר מסלול משחק</div>
+
+            <!-- Path 1: Solo Training -->
+            <button id="btn-solo" class="path-btn solo-path" type="button">
+              <span class="path-ico" aria-hidden="true">🎯</span>
+              <span class="path-copy">
+                <strong>אימון סולו</strong>
+                <small>אימון אישי עם מטרות וציוד מרחף בחדר</small>
+              </span>
+              <span class="path-arrow" aria-hidden="true">‹</span>
+            </button>
+
+            <!-- Path 2: Create Multiplayer Room -->
+            <button id="btn-create-room" class="path-btn host-path" type="button">
+              <span class="path-ico" aria-hidden="true">★</span>
+              <span class="path-copy">
+                <strong>יצירת חדר</strong>
+                <small>פתח חדר PvP או Co-op וקבל קוד להזמנת חברים</small>
+              </span>
+              <span class="path-arrow" aria-hidden="true">‹</span>
+            </button>
+
+            <!-- Path 3: Join by Room Code -->
+            <div class="join-box">
+              <div class="join-label">🔑 הצטרפות בקוד חדר</div>
+              <div class="join-row">
+                <input id="inp-room-code" type="text" inputmode="numeric" maxlength="4" placeholder="קוד 4 ספרות" class="mono" aria-label="קוד חדר בן 4 ספרות" />
+                <button id="btn-join-room" class="btn-outline" type="button">הצטרף</button>
+              </div>
+            </div>
+
+            <div id="menu-err" class="menu-err hidden" role="alert"></div>
+          </div>
+
+          <!-- Step 2: Multiplayer Lobby View -->
+          <div id="lobby-room" class="lobby-view hidden">
+            <div class="room-code-card">
+              <div class="room-code-meta">
+                <span class="room-code-lbl">קוד החדר לשיתוף</span>
+                <div class="room-code-line">
+                  <strong id="lobby-code" class="mono room-code-big">----</strong>
+                  <button id="btn-copy-code" class="btn-outline sm" type="button" title="העתק קוד חדר">📋 העתק קוד</button>
+                </div>
+              </div>
+              <button id="btn-leave-room" class="btn-ghost sm" type="button">עזוב חדר</button>
+            </div>
+
+            <div class="lobby-meta-bar">
+              <span id="lobby-mode-pill" class="meta-pill">קרב PvP</span>
+              <span id="lobby-count-pill" class="meta-pill">1 מחוברים</span>
+            </div>
+
+            <div id="lobby-players" class="lobby-players" aria-label="רשימת שחקנים בחדר"></div>
+
+            <button id="btn-start-match" class="btn-primary full" type="button">▶ התחל משחק לכולם</button>
+            <div id="lobby-wait-msg" class="wait-msg hidden" role="status">⏳ ממתין שמארח החדר יתחיל את המשחק...</div>
+          </div>
+        </section>
+
+        <!-- Player Setup & Match Configuration Column -->
+        <section class="menu-card tactical-card setup-card">
+          <div class="card-section-title">פרופיל והגדרות סיבוב</div>
+
           <div class="field-row">
             <label for="inp-name">שם שחקן</label>
             <input id="inp-name" type="text" value="שחקן 1" maxlength="14" />
@@ -277,10 +418,15 @@
             </div>
           </div>
 
-          <div class="field-row" id="shirt-row">
-            <label>צבע חולצה (3+ שחקנים)</label>
-            <div class="shirt-swatches" id="shirt-swatches"></div>
-            <button id="btn-calibrate-shirt" class="btn-ghost sm" type="button">כיול צבע חולצה</button>
+          <div class="field-row shirt-field" id="shirt-row">
+            <div class="shirt-head">
+              <label>צבע חולצה (3+ שחקנים)</label>
+              <span id="shirt-selected-lbl" class="shirt-selected-lbl">אדום</span>
+            </div>
+            <div class="shirt-controls">
+              <div class="shirt-swatches" id="shirt-swatches"></div>
+              <button id="btn-calibrate-shirt" class="btn-ghost sm" type="button">🎯 כיול</button>
+            </div>
           </div>
           <div id="shirt-calib-status" class="shirt-calib-status"></div>
 
@@ -289,42 +435,54 @@
             <span>מצב הדגמה (ללא מצלמה)</span>
           </label>
         </section>
-
-        <!-- Actions / Room Lobby Column -->
-        <section class="menu-card actions-card">
-          <div id="lobby-idle">
-            <button id="btn-solo" class="btn-primary full">התחל אימון סולו</button>
-            <div class="divider"><span>רב-משתתפים (קוד חדר)</span></div>
-            <button id="btn-create-room" class="btn-outline full">צור חדר חדש</button>
-            <div class="join-row">
-              <input id="inp-room-code" type="text" inputmode="numeric" maxlength="4" placeholder="קוד 4 ספרות" class="mono" />
-              <button id="btn-join-room" class="btn-outline">הצטרף</button>
-            </div>
-            <div id="menu-err" class="menu-err hidden"></div>
-          </div>
-
-          <div id="lobby-room" class="hidden">
-            <div class="room-header">
-              <span>קוד חדר:</span>
-              <strong id="lobby-code" class="mono room-code-big">----</strong>
-              <button id="btn-leave-room" class="btn-ghost sm">עזוב</button>
-            </div>
-            <div id="lobby-players" class="lobby-players"></div>
-            <button id="btn-start-match" class="btn-primary full">התחל משחק לכולם</button>
-            <div id="lobby-wait-msg" class="wait-msg hidden">ממתין שמארח החדר יתחיל את המשחק...</div>
-          </div>
-        </section>
       </div>
     </div>
   </main>
 
+  <!-- HUD & Accessibility Settings Modal (Accessible from both Menu and In-Game HUD) -->
+  <div id="settings-modal" class="overlay-card hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="overlay-inner tactical-card settings-card">
+      <div class="modal-head">
+        <h3 id="settings-title">⚙ הגדרות תצוגה ונגישות</h3>
+        <button id="btn-close-settings" class="btn-ghost sm" type="button">סגור</button>
+      </div>
+
+      <div class="settings-list">
+        <div class="field-row">
+          <label>פריסת ידיים</label>
+          <div class="seg-group" id="hand-group">
+            <button type="button" class="seg active" data-hand="right">ימני (רגיל)</button>
+            <button type="button" class="seg" data-hand="left">שמאלי (מראה)</button>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <label>גודל כפתורי מגע</label>
+          <div class="seg-group" id="btnsize-group">
+            <button type="button" class="seg" data-btnsize="sm">קטן</button>
+            <button type="button" class="seg active" data-btnsize="md">רגיל</button>
+            <button type="button" class="seg" data-btnsize="lg">גדול</button>
+          </div>
+        </div>
+
+        <label class="toggle-row settings-toggle">
+          <input type="checkbox" id="chk-reduced-motion" />
+          <span>
+            <strong>הפחתת תנועה, הבהובים ורעידות</strong>
+            <small>מקפיא רקע מונפש ומחליף הבזקי פגיעה בחיווי שקט</small>
+          </span>
+        </label>
+      </div>
+    </div>
+  </div>
+
   <!-- Portrait Orientation Prompt -->
   <div id="rotate-overlay" class="rotate-overlay hidden">
-    <div class="rotate-box">
+    <div class="rotate-box tactical-card">
       <div class="rotate-icon">📱↻</div>
       <h2>סובב את הטלפון לרוחב</h2>
       <p>המשחק מותאם לתצוגה רוחבית מלאה.</p>
-      <button id="btn-dismiss-rotate" class="btn-outline sm">המשך בכל זאת</button>
+      <button id="btn-dismiss-rotate" class="btn-outline sm" type="button">המשך בכל זאת</button>
     </div>
   </div>
 

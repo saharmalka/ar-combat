@@ -10,7 +10,7 @@ import { PersonDetector, classifyShirtColorDetailed } from './aiDetector.js';
 import { InputController, needsMotionPermission } from './input.js';
 import { NetManager } from './net.js';
 
-export const APP_VERSION = 'v0.4.0';
+export const APP_VERSION = 'v0.5.0';
 
 // ---------------------------------------------------------------------------
 // v0.4.0 stabilization helpers (exported for automated tests)
@@ -120,6 +120,10 @@ export class ARCombatGame {
     this.inDemoMode = false;
     this.isMultiplayer = false;
     this.rotateDismissed = false;
+    this.handedness = 'right';
+    this.btnSize = 'md';
+    this.reducedMotion = false;
+    this.hostId = null;
 
     this.state = 'menu';
     this.roundEndAt = 0;
@@ -195,16 +199,19 @@ export class ARCombatGame {
       b.className = 'shirt-btn' + (c.id === this.shirtColor ? ' active' : '');
       b.style.background = c.hex;
       b.title = c.label;
+      b.setAttribute('aria-label', 'צבע חולצה ' + c.label);
       b.dataset.color = c.id;
       b.onclick = () => this._chooseShirtColor(c.id);
       swWrap.appendChild(b);
     }
+    this._syncShirtSelectedLabel();
 
     $('mode-group').querySelectorAll('.seg').forEach((btn) => {
       btn.onclick = () => {
         this.mode = btn.dataset.mode;
         $('mode-group').querySelectorAll('.seg').forEach((x) => x.classList.toggle('active', x === btn));
         $('shirt-row').classList.toggle('hidden', this.mode !== 'pvp');
+        this._updateLobbyMeta();
       };
     });
 
@@ -212,6 +219,7 @@ export class ARCombatGame {
       btn.onclick = () => {
         this.roundMinutes = Number(btn.dataset.dur);
         $('dur-group').querySelectorAll('.seg').forEach((x) => x.classList.toggle('active', x === btn));
+        this._updateLobbyMeta();
       };
     });
 
@@ -234,6 +242,9 @@ export class ARCombatGame {
       });
     }
 
+    // v0.5.0 HUD & Accessibility settings (persisted in localStorage)
+    this._initAccessibilitySettings();
+
     $('chk-demo').onchange = (e) => { this.forceDemo = e.target.checked; };
     $('inp-name').oninput = (e) => { this.playerName = e.target.value.trim() || 'שחקן'; };
 
@@ -254,8 +265,9 @@ export class ARCombatGame {
         const code = await this.net.hostRoom();
         this.isMultiplayer = true;
         this.myId = this.net.peerId;
+        this.hostId = this.myId;
         this.players.clear();
-        this._registerPlayer(this.myId, this.playerName, this.shirtColor);
+        this._registerPlayer(this.myId, this.playerName, this.shirtColor, true);
         this._showLobbyRoom(code, true);
       } catch (err) {
         this._setMenuError(err.message || 'שגיאה ביצירת חדר');
@@ -286,10 +298,63 @@ export class ARCombatGame {
     $('btn-leave-room').onclick = () => {
       this.net.disconnect();
       this.isMultiplayer = false;
+      this.hostId = null;
       this.players.clear();
       $('lobby-room').classList.add('hidden');
       $('lobby-idle').classList.remove('hidden');
+      this._setMenuFlowStep('menu');
     };
+
+    const copyBtn = $('btn-copy-code');
+    if (copyBtn) {
+      copyBtn.onclick = async () => {
+        const code = ($('lobby-code')?.textContent || this.net.roomCode || '').trim();
+        if (!code || code === '----') return;
+        let ok = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(code);
+            ok = true;
+          }
+        } catch {}
+        if (!ok) {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = code;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            ok = document.execCommand('copy');
+            ta.remove();
+          } catch {}
+        }
+        copyBtn.textContent = ok ? '✓ הועתק!' : 'קוד: ' + code;
+        clearTimeout(this._copyTimer);
+        this._copyTimer = setTimeout(() => { copyBtn.textContent = '📋 העתק קוד'; }, 1800);
+      };
+    }
+
+    const retryCamBtn = $('btn-retry-cam');
+    if (retryCamBtn) {
+      retryCamBtn.onclick = async () => {
+        retryCamBtn.disabled = true;
+        retryCamBtn.textContent = '⏳ מנסה שוב...';
+        const ok = await this.cameraFeed.start(false);
+        if (ok === 'cancelled') {
+          // Round was left / ended / restarted while waiting: do not touch state or banners.
+          retryCamBtn.disabled = false;
+          retryCamBtn.textContent = '↻ נסה להפעיל מצלמה שוב';
+          return;
+        }
+        this.inDemoMode = !ok;
+        this.scene3d.setDemoMode(this.inDemoMode);
+        $('demo-aim-pad').classList.toggle('hidden', !this.inDemoMode);
+        this._updateReadyChecklist();
+        retryCamBtn.disabled = false;
+        retryCamBtn.textContent = '↻ נסה להפעיל מצלמה שוב';
+      };
+    }
 
     $('btn-start-match').onclick = () => {
       this._requestMotionFromGesture();
@@ -393,11 +458,13 @@ export class ARCombatGame {
     });
   }
 
-  _registerPlayer(id, name, shirtColor) {
+  _registerPlayer(id, name, shirtColor, isHost = false) {
     this.players.set(id, {
       id,
       name: name || 'שחקן',
       shirtColor: shirtColor || 'red',
+      isHost: Boolean(isHost),
+      connected: true,
       hp: MAX_HP,
       shield: MAX_SHIELD,
       kills: 0,
@@ -414,7 +481,12 @@ export class ARCombatGame {
 
   _applyRoster(list) {
     this.players.clear();
-    for (const p of list) this.players.set(p.id, { ...p });
+    let foundHost = null;
+    for (const p of list) {
+      this.players.set(p.id, { ...p, connected: p.connected !== false });
+      if (p.isHost) foundHost = p.id;
+    }
+    this.hostId = foundHost || (list[0] ? list[0].id : this.hostId);
     const me = this.players.get(this.myId);
     if (me) {
       this.hp = me.hp;
@@ -425,23 +497,65 @@ export class ARCombatGame {
     this._updateHud();
   }
 
+  _setMenuFlowStep(step) {
+    const sMenu = $('step-ind-menu');
+    const sLobby = $('step-ind-lobby');
+    if (!sMenu || !sLobby) return;
+    if (step === 'lobby') {
+      sMenu.className = 'step done';
+      sLobby.className = 'step active';
+    } else {
+      sMenu.className = 'step active';
+      sLobby.className = 'step';
+    }
+  }
+
+  _updateLobbyMeta() {
+    const modePill = $('lobby-mode-pill');
+    if (modePill) {
+      const modeLbl = this.mode === 'coop' ? 'שיתופי (רחפנים)' : 'קרב PvP';
+      modePill.textContent = `${modeLbl} | ${this.roundMinutes} דק׳`;
+    }
+    const countPill = $('lobby-count-pill');
+    if (countPill) {
+      const n = Math.max(1, this.players.size);
+      countPill.textContent = `● ${n} מחוברים`;
+    }
+  }
+
   _showLobbyRoom(code, isHost) {
     $('lobby-idle').classList.add('hidden');
     $('lobby-room').classList.remove('hidden');
     $('lobby-code').textContent = code;
+    const copyBtn = $('btn-copy-code');
+    if (copyBtn) copyBtn.textContent = '📋 העתק קוד';
     $('btn-start-match').classList.toggle('hidden', !isHost);
     $('lobby-wait-msg').classList.toggle('hidden', isHost);
+    this._setMenuFlowStep('lobby');
+    this._updateLobbyMeta();
     this._renderLobbyPlayers();
   }
 
   _renderLobbyPlayers() {
     const el = $('lobby-players');
     el.innerHTML = '';
+    this._updateLobbyMeta();
     for (const p of this.players.values()) {
       const sw = SHIRT_COLORS.find((c) => c.id === p.shirtColor) || SHIRT_COLORS[0];
+      const isHost = Boolean(p.isHost || (this.hostId && p.id === this.hostId));
       const row = document.createElement('div');
       row.className = 'lobby-player-item';
-      row.innerHTML = `<span>${this._esc(p.name)}${p.id === this.myId ? ' (אתה)' : ''}</span><span><i class="swatch-dot" style="background:${sw.hex}"></i> ${sw.label}</span>`;
+      row.innerHTML = `
+        <div class="lp-main">
+          <strong>${this._esc(p.name)}${p.id === this.myId ? ' (אתה)' : ''}</strong>
+          <span class="role-badge ${isHost ? 'host' : 'guest'}">${isHost ? '★ מארח' : '● אורח'}</span>
+        </div>
+        <div class="lp-badges">
+          ${p.connected === false
+            ? '<span class="status-badge disconnected">✕ מנותק</span>'
+            : '<span class="status-badge connected">● מחובר</span>'}
+          <span><i class="swatch-dot" style="background:${sw.hex}"></i>${sw.label}</span>
+        </div>`;
       el.appendChild(row);
     }
   }
@@ -509,6 +623,7 @@ export class ARCombatGame {
     this._matchStartedAt = performance.now();
 
     const camOk = await this.cameraFeed.start(this.forceDemo);
+    if (camOk === 'cancelled') return; // exited / ended / superseded while the camera request was pending
     this.inDemoMode = !camOk;
     this.scene3d.setDemoMode(this.inDemoMode);
     $('demo-aim-pad').classList.toggle('hidden', !this.inDemoMode);
@@ -547,6 +662,7 @@ export class ARCombatGame {
     if (this.state !== 'playing' || this.roundPhase !== 'loading') return;
     this.cameraReady = true;
     this.roundPhase = 'ready';
+    this._updateReadyChecklist();
     this._markLocalReady(false);
   }
 
@@ -569,19 +685,82 @@ export class ARCombatGame {
     $('hud-timer').textContent = `${mm}:${ss}`;
   }
 
-  // --- v0.4.0 Ready / Loading sync + shared 3-2-1 countdown ---
+  // --- v0.4.0/v0.5.0 Ready / Loading sync + shared 3-2-1 countdown ---
   _showReadyOverlay() {
     const ov = $('ready-overlay');
     if (!ov) return;
     ov.classList.remove('hidden');
     $('ready-count').classList.add('hidden');
     $('ready-panel').classList.remove('hidden');
+    const lobbyStep = $('ready-step-lobby');
+    if (lobbyStep) lobbyStep.classList.toggle('hidden', !this.isMultiplayer);
     const btn = $('btn-ready');
     btn.disabled = true;
-    btn.textContent = 'טוען מצלמה וזיהוי...';
-    $('ready-status').textContent = 'מכין את המצלמה ומערכת הזיהוי...';
+    btn.textContent = '⏳ טוען מצלמה וזיהוי...';
+    $('ready-status').textContent = this.mode === 'pvp'
+      ? 'טוען מצלמה ומודל זיהוי AI...'
+      : 'מכין את המצלמה ושדה הקרב...';
     $('btn-ready-calibrate').classList.toggle('hidden', this.mode !== 'pvp');
+    this._updateReadyChecklist();
     this._renderReadyList();
+  }
+
+  _updateReadyChecklist() {
+    const stepCam = $('step-cam');
+    const stepAi = $('step-ai');
+    const deniedBanner = $('cam-denied-banner');
+    const hudNotice = $('hud-cam-notice');
+    const isDenied = this.cameraFeed.lastError === 'denied';
+
+    if (deniedBanner) deniedBanner.classList.toggle('hidden', !isDenied);
+    if (hudNotice) hudNotice.classList.toggle('hidden', !isDenied);
+
+    if (stepCam) {
+      if (this.cameraFeed.active) {
+        stepCam.className = 'ready-step done';
+        stepCam.innerHTML = '<span class="step-ico" aria-hidden="true">✓</span><span class="step-txt">מצלמה אחורית פעילה ומוכנה</span>';
+      } else if (isDenied) {
+        stepCam.className = 'ready-step warn';
+        stepCam.innerHTML = '<span class="step-ico" aria-hidden="true">⚠</span><span class="step-txt">הרשאת מצלמה נדחתה — פועל במצב הדגמה</span>';
+      } else if (this.inDemoMode) {
+        stepCam.className = 'ready-step done';
+        stepCam.innerHTML = '<span class="step-ico" aria-hidden="true">ℹ</span><span class="step-txt">מצב הדגמה פעיל (ללא מצלמה)</span>';
+      } else {
+        stepCam.className = 'ready-step loading';
+        stepCam.innerHTML = '<span class="step-ico" aria-hidden="true">⏳</span><span class="step-txt">מפעיל מצלמה...</span>';
+      }
+    }
+
+    if (stepAi) {
+      if (this.mode !== 'pvp') {
+        stepAi.classList.add('hidden');
+      } else {
+        stepAi.classList.remove('hidden');
+        const st = this.detector.status;
+        if (st === 'ready') {
+          stepAi.className = 'ready-step done';
+          stepAi.innerHTML = '<span class="step-ico" aria-hidden="true">✓</span><span class="step-txt">מערכת זיהוי AI מוכנה</span>';
+        } else if (st === 'unavailable') {
+          stepAi.className = 'ready-step warn';
+          stepAi.innerHTML = '<span class="step-ico" aria-hidden="true">⚠</span><span class="step-txt">זיהוי AI לא זמין — ממשיך ללא זיהוי אוטומטי</span>';
+        } else {
+          stepAi.className = 'ready-step loading';
+          stepAi.innerHTML = '<span class="step-ico" aria-hidden="true">⏳</span><span class="step-txt">טוען מודל זיהוי AI...</span>';
+        }
+      }
+    }
+  }
+
+  _updateReadyWaitingStatus() {
+    const el = $('ready-status');
+    if (!el || !this.isMultiplayer) return;
+    const waiting = Array.from(this.players.values()).filter((p) => !this.readyPlayers.has(p.id));
+    if (waiting.length === 0) {
+      el.textContent = '✓ כולם מוכנים! מתחילים ספירה לאחור...';
+    } else {
+      const names = waiting.map((p) => p.name).join(', ');
+      el.textContent = `⏳ ממתין ל: ${names} (${this.players.size - waiting.length}/${this.players.size} מוכנים)`;
+    }
   }
 
   _renderReadyList() {
@@ -590,7 +769,8 @@ export class ARCombatGame {
     if (!this.isMultiplayer) { el.innerHTML = ''; return; }
     el.innerHTML = Array.from(this.players.values()).map((p) => {
       const rdy = this.readyPlayers.has(p.id);
-      return `<div class="ready-player ${rdy ? 'ok' : ''}"><span>${this._esc(p.name)}${p.id === this.myId ? ' (אתה)' : ''}</span><span>${rdy ? '✓ מוכן' : '… טוען'}</span></div>`;
+      const isHost = Boolean(p.isHost || (this.hostId && p.id === this.hostId));
+      return `<div class="ready-player ${rdy ? 'ok' : ''}"><span>${this._esc(p.name)}${p.id === this.myId ? ' (אתה)' : ''}${isHost ? ' ★' : ''}</span><span>${rdy ? '✓ מוכן' : '⏳ ממתין...'}</span></div>`;
     }).join('');
   }
 
@@ -612,8 +792,10 @@ export class ARCombatGame {
       this._renderReadyList();
       this._hostCheckAllReady();
     } else {
+      this.readyPlayers.add(this.myId);
+      this._renderReadyList();
+      this._updateReadyWaitingStatus();
       this.net.send({ t: 'ready', id: this.myId });
-      if ($('ready-status')) $('ready-status').textContent = 'מוכן! ממתין לשאר השחקנים...';
       // Re-send until the host starts the countdown (covers messages lost during loading)
       clearInterval(this._readyRetry);
       this._readyRetry = setInterval(() => {
@@ -632,9 +814,7 @@ export class ARCombatGame {
     const ids = Array.from(this.players.keys());
     const allReady = ids.length > 0 && ids.every((id) => this.readyPlayers.has(id));
     this.net.send({ t: 'ready_state', ready: Array.from(this.readyPlayers) });
-    if ($('ready-status')) {
-      $('ready-status').textContent = allReady ? 'כולם מוכנים!' : `מוכנים: ${ids.filter((id) => this.readyPlayers.has(id)).length}/${ids.length}`;
-    }
+    this._updateReadyWaitingStatus();
     if (allReady && this.localReady) {
       const startAt = Date.now();
       this.net.send({ t: 'countdown', startAt, durMs: COUNTDOWN_MS, durSec: this.roundDurationSec });
@@ -759,6 +939,7 @@ export class ARCombatGame {
   }
 
   _refreshShirtSwatches() {
+    this._syncShirtSelectedLabel();
     const wrap = $('shirt-swatches');
     if (!wrap) return;
     const taken = this._takenShirtColors();
@@ -784,6 +965,7 @@ export class ARCombatGame {
     if (!this.cameraFeed.active && !this.forceDemo) {
       if (status) status.textContent = 'מפעיל מצלמה לכיול...';
       const ok = await this.cameraFeed.start(false);
+      if (ok === 'cancelled') return;
       startedHere = ok;
     }
     const video = $('cam-video');
@@ -853,17 +1035,17 @@ export class ARCombatGame {
     if (mode === 'waiting') {
       btn.textContent = 'ממתין למארח...';
       btn.disabled = true;
-      if (msg) { msg.textContent = 'הבקשה לסיבוב חדש נשלחה למארח'; msg.classList.remove('hidden'); }
+      if (msg) { msg.textContent = '⏳ הבקשה לסיבוב חוזר נשלחה למארח'; msg.classList.remove('hidden'); }
     } else if (mode === 'guest') {
-      btn.textContent = 'בקש סיבוב חדש';
+      btn.textContent = 'בקש סיבוב חוזר';
       btn.disabled = false;
       if (msg) msg.classList.add('hidden');
     } else if (mode === 'host-requested') {
-      btn.textContent = 'סיבוב חדש';
+      btn.textContent = 'התחל סיבוב חדש';
       btn.disabled = false;
-      if (msg) { msg.textContent = `${this.rematchRequests.size} שחקנים מבקשים סיבוב חדש`; msg.classList.remove('hidden'); }
+      if (msg) { msg.textContent = `🔔 ${this.rematchRequests.size} שחקנים מבקשים סיבוב חוזר`; msg.classList.remove('hidden'); }
     } else {
-      btn.textContent = 'סיבוב חדש';
+      btn.textContent = 'התחל סיבוב חדש';
       btn.disabled = false;
       if (msg) msg.classList.add('hidden');
     }
@@ -889,6 +1071,11 @@ export class ARCombatGame {
     $('round-end-overlay').classList.add('hidden');
     $('respawn-overlay').classList.add('hidden');
     $('scoreboard-modal').classList.add('hidden');
+    $('hud-cam-notice')?.classList.add('hidden');
+    $('settings-modal')?.classList.add('hidden');
+    if ($('lobby-room')?.classList.contains('hidden')) {
+      this._setMenuFlowStep('menu');
+    }
   }
 
   // --- Weapons & Firing ---
@@ -1215,10 +1402,16 @@ export class ARCombatGame {
 
   _triggerLocalDamageFeedback(shieldBroken = false) {
     sound.playDamage(shieldBroken);
-    if (navigator.vibrate) navigator.vibrate(shieldBroken ? [80, 40, 120] : 55);
+    if (navigator.vibrate && !this.reducedMotion) navigator.vibrate(shieldBroken ? [80, 40, 120] : 55);
     const fl = $('damage-flash');
-    fl.classList.add('show');
-    setTimeout(() => fl.classList.remove('show'), 190);
+    if (this.reducedMotion) {
+      fl.classList.add('calm', 'show');
+      setTimeout(() => fl.classList.remove('show'), 260);
+    } else {
+      fl.classList.remove('calm');
+      fl.classList.add('show');
+      setTimeout(() => fl.classList.remove('show'), 190);
+    }
     this._updateHud();
   }
 
@@ -1553,9 +1746,8 @@ export class ARCombatGame {
     if (msg.t === 'ready_state' && this.net.role === 'guest') {
       this.readyPlayers = new Set(msg.ready || []);
       this._renderReadyList();
-      if ($('ready-status') && this.localReady && this.roundPhase === 'ready') {
-        const total = this.players.size;
-        $('ready-status').textContent = `מוכנים: ${this.readyPlayers.size}/${total} — ממתין לשאר השחקנים...`;
+      if (this.localReady && this.roundPhase === 'ready') {
+        this._updateReadyWaitingStatus();
       }
       return;
     }
@@ -1672,18 +1864,102 @@ export class ARCombatGame {
     this._toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
   }
 
+  _syncShirtSelectedLabel() {
+    const lbl = $('shirt-selected-lbl');
+    if (!lbl) return;
+    const sw = SHIRT_COLORS.find((c) => c.id === this.shirtColor) || SHIRT_COLORS[0];
+    lbl.textContent = sw.label;
+  }
+
+  _initAccessibilitySettings() {
+    const osReduced = (() => {
+      try { return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch { return false; }
+    })();
+    try {
+      const savedHand = localStorage.getItem('ar_combat_handedness');
+      this.handedness = savedHand === 'left' ? 'left' : 'right';
+      const savedSize = localStorage.getItem('ar_combat_btn_size');
+      this.btnSize = (savedSize === 'sm' || savedSize === 'lg') ? savedSize : 'md';
+      const savedRm = localStorage.getItem('ar_combat_reduced_motion');
+      this.reducedMotion = savedRm === null ? osReduced : savedRm === 'true';
+    } catch {
+      this.handedness = 'right';
+      this.btnSize = 'md';
+      this.reducedMotion = osReduced;
+    }
+
+    this._applyDisplaySettings();
+
+    const handGroup = $('hand-group');
+    if (handGroup) {
+      handGroup.querySelectorAll('.seg').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.hand === this.handedness);
+        btn.onclick = () => {
+          this.handedness = btn.dataset.hand === 'left' ? 'left' : 'right';
+          try { localStorage.setItem('ar_combat_handedness', this.handedness); } catch {}
+          this._applyDisplaySettings();
+          handGroup.querySelectorAll('.seg').forEach((x) => x.classList.toggle('active', x === btn));
+        };
+      });
+    }
+
+    const sizeGroup = $('btnsize-group');
+    if (sizeGroup) {
+      sizeGroup.querySelectorAll('.seg').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.btnsize === this.btnSize);
+        btn.onclick = () => {
+          this.btnSize = (btn.dataset.btnsize === 'sm' || btn.dataset.btnsize === 'lg') ? btn.dataset.btnsize : 'md';
+          try { localStorage.setItem('ar_combat_btn_size', this.btnSize); } catch {}
+          this._applyDisplaySettings();
+          sizeGroup.querySelectorAll('.seg').forEach((x) => x.classList.toggle('active', x === btn));
+        };
+      });
+    }
+
+    const rmChk = $('chk-reduced-motion');
+    if (rmChk) {
+      rmChk.checked = this.reducedMotion;
+      rmChk.onchange = (e) => {
+        this.reducedMotion = Boolean(e.target.checked);
+        try { localStorage.setItem('ar_combat_reduced_motion', String(this.reducedMotion)); } catch {}
+        this._applyDisplaySettings();
+      };
+    }
+
+    const modal = $('settings-modal');
+    const openSettings = () => { if (modal) modal.classList.remove('hidden'); };
+    const closeSettings = () => { if (modal) modal.classList.add('hidden'); };
+    $('btn-menu-settings')?.addEventListener('click', openSettings);
+    $('btn-hud-settings')?.addEventListener('click', openSettings);
+    $('btn-close-settings')?.addEventListener('click', closeSettings);
+    modal?.addEventListener('click', (e) => { if (e.target === modal) closeSettings(); });
+  }
+
+  _applyDisplaySettings() {
+    const root = document.documentElement;
+    root.dataset.handedness = this.handedness;
+    root.dataset.btnSize = this.btnSize;
+    root.dataset.reducedMotion = String(this.reducedMotion);
+  }
+
   _updateAiBadge(status, label) {
     const el = $('hud-ai-badge');
     if (!el) return;
     el.classList.remove('ready', 'err');
-    if (status === 'ready') el.classList.add('ready');
-    else if (status === 'unavailable') el.classList.add('err');
-    $('ai-text').textContent = label;
+    let prefix = '⏳ ';
+    if (status === 'ready') { el.classList.add('ready'); prefix = '✓ '; }
+    else if (status === 'unavailable') { el.classList.add('err'); prefix = '✕ '; }
+    $('ai-text').textContent = prefix + label;
+    if (this.state === 'playing' && (this.roundPhase === 'loading' || this.roundPhase === 'ready')) {
+      this._updateReadyChecklist();
+    }
   }
 
   _updateHud() {
     $('hp-fill').style.width = `${Math.max(0, (this.hp / MAX_HP) * 100)}%`;
-    $('hp-fill').classList.toggle('low', this.hp <= 30);
+    const lowHp = this.hp <= 30;
+    $('hp-fill').classList.toggle('low', lowHp);
+    $('hp-low-tag')?.classList.toggle('hidden', !lowHp);
     $('hp-val').textContent = String(Math.ceil(this.hp));
 
     $('sh-fill').style.width = `${Math.max(0, (this.shield / MAX_SHIELD) * 100)}%`;
@@ -1691,9 +1967,12 @@ export class ARCombatGame {
 
     const cfg = WEAPONS[this.weaponId];
     const a = this.ammo[this.weaponId];
+    const lowAmmo = a.mag <= Math.max(2, Math.ceil(cfg.magSize * 0.2));
     $('weapon-name').textContent = cfg.name;
     $('ammo-mag').textContent = String(a.mag);
     $('ammo-res').textContent = String(a.reserve);
+    $('ammo-box')?.classList.toggle('low', lowAmmo);
+    $('ammo-low-tag')?.classList.toggle('hidden', !lowAmmo);
 
     const me = this.players.get(this.myId);
     $('kills-val').textContent = String(me ? me.kills : 0);
@@ -1702,16 +1981,58 @@ export class ARCombatGame {
 
   _renderScoreboard(tbody) {
     const sorted = Array.from(this.players.values()).sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
-    tbody.innerHTML = sorted.map((p) => {
+    tbody.innerHTML = sorted.map((p, idx) => {
       const sw = SHIRT_COLORS.find((c) => c.id === p.shirtColor) || SHIRT_COLORS[0];
-      return `<tr>
-        <td>${this._esc(p.name)}${p.id === this.myId ? ' (אתה)' : ''}</td>
-        <td><i class="swatch-dot" style="background:${sw.hex}"></i> ${sw.label}</td>
+      const isHost = Boolean(p.isHost || (this.hostId && p.id === this.hostId));
+      const isMe = p.id === this.myId;
+      return `<tr class="${isMe ? 'me-row' : ''}">
+        <td class="mono"><b>#${idx + 1}</b></td>
+        <td>${this._esc(p.name)}${isMe ? ' (אתה)' : ''}${isHost && this.isMultiplayer ? ' ★' : ''}</td>
+        <td><i class="swatch-dot" style="background:${sw.hex}"></i>${sw.label}</td>
         <td><b>${p.kills}</b></td>
         <td>${p.deaths}</td>
         <td>${p.streak}</td>
       </tr>`;
     }).join('');
+  }
+
+  _renderResultsSummary(sorted) {
+    const badge = $('end-mode-badge');
+    const cards = $('end-summary-cards');
+    const me = this.players.get(this.myId);
+    const myRank = Math.max(1, sorted.findIndex((p) => p.id === this.myId) + 1);
+    const totalKills = sorted.reduce((acc, p) => acc + (p.kills || 0), 0);
+
+    if (this.mode === 'coop') {
+      if (badge) badge.textContent = '⚡ מצב שיתופי (Co-op)';
+      if (cards) {
+        cards.innerHTML = `
+          <div class="stat-card highlight"><span class="stat-card-lbl">ניקוד קבוצתי</span><span class="stat-card-val mono">${this.coopTeamScore}</span></div>
+          <div class="stat-card highlight"><span class="stat-card-lbl">גל שהגעתם אליו</span><span class="stat-card-val mono">גל ${this.coopWave}</span></div>
+          <div class="stat-card"><span class="stat-card-lbl">רחפנים שחוסלו</span><span class="stat-card-val mono">${totalKills}</span></div>
+          <div class="stat-card"><span class="stat-card-lbl">החיסולים שלך</span><span class="stat-card-val mono">${me ? me.kills : 0}</span></div>
+        `;
+      }
+    } else if (!this.isMultiplayer) {
+      if (badge) badge.textContent = '🎯 אימון סולו';
+      if (cards) {
+        cards.innerHTML = `
+          <div class="stat-card highlight"><span class="stat-card-lbl">הריגות באימון</span><span class="stat-card-val mono">${me ? me.kills : 0}</span></div>
+          <div class="stat-card"><span class="stat-card-lbl">רצף נוכחי</span><span class="stat-card-val mono">${me ? me.streak : 0}</span></div>
+          <div class="stat-card"><span class="stat-card-lbl">משך סיבוב</span><span class="stat-card-val mono">${Math.round(this.roundDurationSec / 60)} דק׳</span></div>
+        `;
+      }
+    } else {
+      if (badge) badge.textContent = '🏆 קרב PvP';
+      if (cards) {
+        cards.innerHTML = `
+          <div class="stat-card highlight"><span class="stat-card-lbl">הדירוג שלך</span><span class="stat-card-val mono" dir="ltr">#${myRank} / ${sorted.length}</span></div>
+          <div class="stat-card"><span class="stat-card-lbl">הריגות</span><span class="stat-card-val mono">${me ? me.kills : 0}</span></div>
+          <div class="stat-card"><span class="stat-card-lbl">מיתות</span><span class="stat-card-val mono">${me ? me.deaths : 0}</span></div>
+          <div class="stat-card"><span class="stat-card-lbl">רצף</span><span class="stat-card-val mono">${me ? me.streak : 0}</span></div>
+        `;
+      }
+    }
   }
 
   _showRoundEnd() {
@@ -1725,13 +2046,17 @@ export class ARCombatGame {
     this.cameraFeed.stop();
     $('ready-overlay')?.classList.add('hidden');
     $('ai-target-box').classList.add('hidden');
+    $('hud-cam-notice')?.classList.add('hidden');
     this.rematchRequested = false;
     this._setRematchUi(this.isMultiplayer && this.net.role === 'guest' ? 'guest' : 'host');
-    const sorted = Array.from(this.players.values()).sort((a, b) => b.kills - a.kills);
+    const sorted = Array.from(this.players.values()).sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
     const top = sorted[0];
     $('winner-text').textContent = this.mode === 'coop'
       ? `ניקוד קבוצתי: ${this.coopTeamScore} • הגעתם לגל ${this.coopWave}`
-      : (top ? `המנצח: ${top.name} עם ${top.kills} הריגות!` : 'הסיבוב הסתיים');
+      : (!this.isMultiplayer
+        ? `אימון סולו הסתיים • ${top ? top.kills : 0} הריגות`
+        : (top ? `🏆 המנצח: ${top.name} עם ${top.kills} הריגות!` : 'הסיבוב הסתיים'));
+    this._renderResultsSummary(sorted);
     this._renderScoreboard($('end-sb-body'));
     $('round-end-overlay').classList.remove('hidden');
   }

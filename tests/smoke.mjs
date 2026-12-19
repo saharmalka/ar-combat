@@ -48,7 +48,7 @@ try {
     gfxQuality: window.__game.graphicsQuality
   }));
   assert.equal(menuCheck.dir, 'rtl');
-  assert.equal(menuCheck.ver, 'v0.4.0');
+  assert.equal(menuCheck.ver, 'v0.5.0');
   assert.equal(menuCheck.hasQrOpen, false, 'QR print button must be removed');
   assert.equal(menuCheck.hasQrScan, false, 'QR scan button must be removed');
   assert.equal(menuCheck.hasQrModal, false, 'QR modal must be removed');
