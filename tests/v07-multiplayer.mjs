@@ -6,6 +6,7 @@
 // 5. Mid-round join rejection ("המשחק כבר התחיל", zero ghost entries)
 // 6. Guest disconnect & automatic reconnect during active match (HP/shield/kills/slot preserved)
 // 7. Host disconnect detection, Hebrew notice, and full cleanup back to menu
+// 8. Guest disconnects on the Ready screen and reconnects mid-countdown (countdown restored / direct live)
 import { chromium } from 'playwright-core';
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
@@ -282,6 +283,179 @@ try {
   results.hostDisconnect = { title: dcState.title, cleanedUp: true };
 
   await g2.ctx.close();
+
+  // ===== BLOCK 3: Scenario 8 — guest drops on the Ready screen and reconnects during the countdown =====
+  const h8 = await newPage();
+  await h8.page.check('#chk-demo');
+  await h8.page.click('#mode-group [data-mode="coop"]');
+  const code8 = await hostRoom(h8.page);
+  const g8 = await newPage();
+  await g8.page.check('#chk-demo');
+  await g8.page.fill('#inp-name', 'אורח-ספירה');
+  await g8.page.evaluate(() => window.__game.setReconnectConfig({ maxAttempts: 6, baseDelayMs: 150 }));
+  await joinRoom(g8.page, code8);
+  await h8.page.waitForFunction(() => window.__game.players.size === 2, null, { timeout: 6000 });
+  await g8.page.waitForFunction(() => window.__game.players.size === 2, null, { timeout: 6000 });
+  const g8Id = await g8.page.evaluate(() => window.__game.myId);
+
+  // Hold back the guest's Ready so the host stays on the Ready screen
+  await g8.page.evaluate(() => {
+    const g = window.__game;
+    g.__origMarkReady = g._markLocalReady.bind(g);
+    g._markLocalReady = () => {};
+  });
+  // Record every reconnect_accepted the guest receives
+  await g8.page.evaluate(() => {
+    const g = window.__game;
+    g.__reconnectMsgs = [];
+    const orig = g._handleNetMessage.bind(g);
+    g._handleNetMessage = (msg, from) => {
+      if (msg && msg.t === 'reconnect_accepted') g.__reconnectMsgs.push(JSON.parse(JSON.stringify(msg)));
+      return orig(msg, from);
+    };
+  });
+  await h8.page.evaluate(() => window.__game.setReconnectConfig({ graceMs: 15000 }));
+  await h8.page.click('#btn-start-match');
+  await h8.page.waitForFunction(() => window.__game.state === 'playing' && (window.__game.roundPhase === 'ready' || window.__game.roundPhase === 'loading'), null, { timeout: 15000 });
+  await g8.page.waitForFunction(() => window.__game.state === 'playing' && window.__game.roundPhase === 'ready', null, { timeout: 15000 });
+  await h8.page.waitForFunction(() => window.__game.roundPhase === 'ready' && window.__game.localReady, null, { timeout: 15000 });
+  const readyBefore = await Promise.all([h8.page, g8.page].map((pg) => pg.evaluate(() => ({ phase: window.__game.roundPhase, live: window.__game.combatLive }))));
+  assert.equal(readyBefore[0].phase, 'ready', 'Host must be on the Ready screen');
+  assert.equal(readyBefore[1].phase, 'ready', 'Guest must be on the Ready screen');
+
+  // Disconnect the guest right before the countdown, then let the guest become ready + host start countdown
+  // Keep the guest offline (no auto-reconnect attempts) until the host is mid-countdown
+  await g8.page.evaluate(() => { window.__game._reconnecting = true; window.__game.net.ws.close(); });
+  await h8.page.waitForFunction((id) => {
+    const p = window.__game.players.get(id);
+    return p && p.status === 'reconnecting';
+  }, g8Id, { timeout: 8000 });
+  await g8.page.evaluate((id) => {
+    const g = window.__game;
+    g._markLocalReady = g.__origMarkReady;
+    g.localReady = true;
+    g.readyPlayers.add(id);
+  }, g8Id);
+  await h8.page.evaluate((id) => {
+    const g = window.__game;
+    g.readyPlayers.add(id);
+    g._hostCheckAllReady();
+  }, g8Id);
+  await h8.page.waitForFunction(() => window.__game.roundPhase === 'countdown', null, { timeout: 3000 });
+
+  // Guest reconnects while the host is mid-countdown
+  await h8.page.waitForTimeout(700);
+  await g8.page.evaluate(() => { const g = window.__game; g._reconnecting = false; g._startGuestReconnect('test'); });
+  await g8.page.waitForFunction(() => (window.__game.__reconnectMsgs || []).length >= 1, null, { timeout: 10000 });
+  const mid = await g8.page.evaluate(() => {
+    const g = window.__game;
+    const m = g.__reconnectMsgs[g.__reconnectMsgs.length - 1];
+    return {
+      msgPhase: m.roundPhase,
+      msgState: m.state,
+      elapsed: m.countdownElapsedMs,
+      phase: g.roundPhase,
+      live: g.combatLive,
+      overlayHidden: document.getElementById('ready-overlay').classList.contains('hidden'),
+      panelHidden: document.getElementById('ready-panel').classList.contains('hidden'),
+      countHidden: document.getElementById('ready-count').classList.contains('hidden'),
+      rosterSize: g.players.size,
+      myId: g.myId
+    };
+  });
+  const hostMid = await h8.page.evaluate(() => window.__game.roundPhase);
+  assert.equal(mid.msgState, 'playing');
+  assert.equal(mid.msgPhase, 'countdown', 'Host reconnect_accepted must report countdown');
+  assert.equal(hostMid, 'countdown', 'Host must still be mid-countdown when the guest reconnects');
+  assert.ok(typeof mid.elapsed === 'number' && mid.elapsed >= 0 && mid.elapsed < 3650, 'reconnect_accepted must carry countdownElapsedMs, got ' + mid.elapsed);
+  assert.equal(mid.phase, 'countdown', 'Reconnected guest must restore countdown (not stuck on ready)');
+  assert.equal(mid.live, false);
+  assert.equal(mid.overlayHidden, false, 'Countdown overlay must be visible');
+  assert.equal(mid.panelHidden, true, 'Ready panel must be hidden during restored countdown');
+  assert.equal(mid.countHidden, false, 'Countdown number must be visible');
+  assert.equal(mid.myId, g8Id, 'Guest keeps its playerId');
+  assert.equal(mid.rosterSize, 2, 'No duplicate players after countdown reconnect');
+
+  await h8.page.waitForFunction(() => window.__game.roundPhase === 'live', null, { timeout: 8000 });
+  await g8.page.waitForFunction(() => window.__game.roundPhase === 'live' && window.__game.combatLive, null, { timeout: 8000 });
+  await g8.page.waitForTimeout(300);
+  const liveBoth = await Promise.all([h8.page, g8.page].map((pg) => pg.evaluate(() => ({
+    phase: window.__game.roundPhase,
+    live: window.__game.combatLive,
+    overlayHidden: document.getElementById('ready-overlay').classList.contains('hidden'),
+    goClass: document.getElementById('ready-count').classList.contains('go'),
+    remSec: (window.__game.roundEndAt - Date.now()) / 1000,
+    rosterSize: window.__game.players.size,
+    bannerHidden: document.getElementById('reconnect-banner').classList.contains('hidden')
+  }))));
+  const [hostLive, guestLive] = liveBoth;
+  assert.equal(hostLive.phase, 'live');
+  assert.equal(guestLive.phase, 'live', 'Guest must transition into the live round');
+  assert.equal(guestLive.live, true);
+  assert.equal(guestLive.overlayHidden, true, 'Ready overlay must be hidden once live');
+  assert.equal(guestLive.goClass, false);
+  assert.ok(Math.abs(hostLive.remSec - guestLive.remSec) < 1.5, `Remaining round time must be synced (host ${hostLive.remSec.toFixed(2)} vs guest ${guestLive.remSec.toFixed(2)})`);
+  assert.equal(guestLive.rosterSize, 2, 'No duplicate players once live');
+  assert.equal(await h8.page.evaluate(() => window.__game.players.size), 2, 'Host roster has no duplicates');
+
+  // 8b. reconnect_accepted with roundPhase 'countdown' whose elapsed time is already past the countdown
+  //     -> guest goes straight to 'live' with the host's remaining time
+  const direct = await g8.page.evaluate(() => {
+    const g = window.__game;
+    g.roundPhase = 'ready';
+    g.combatLive = false;
+    document.getElementById('ready-overlay').classList.remove('hidden');
+    g._handleNetMessage({
+      t: 'reconnect_accepted', stateSeq: g.lastAppliedStateSeq + 1, playerId: g.myId, mode: g.mode,
+      state: 'playing', roundPhase: 'countdown', countdownElapsedMs: 3900, durSec: g.roundDurationSec,
+      remainingSec: 200, ready: Array.from(g.readyPlayers), roster: g._serializePlayers()
+    }, 'host');
+    return {
+      phase: g.roundPhase, live: g.combatLive,
+      overlayHidden: document.getElementById('ready-overlay').classList.contains('hidden'),
+      remSec: (g.roundEndAt - Date.now()) / 1000, rosterSize: g.players.size
+    };
+  });
+  assert.equal(direct.phase, 'live', 'Finished countdown must put the guest straight into live');
+  assert.equal(direct.live, true);
+  assert.equal(direct.overlayHidden, true);
+  assert.ok(direct.remSec > 198 && direct.remSec <= 200.01, 'Guest must adopt host remaining time, got ' + direct.remSec);
+  assert.equal(direct.rosterSize, 2);
+
+  // 8c. Guest reconnects while not in the match screen (state !== 'playing') and host is mid-countdown
+  await g8.page.evaluate(() => window.__game.exitToMenu());
+  await g8.page.evaluate(() => {
+    const g = window.__game;
+    g._handleNetMessage({
+      t: 'reconnect_accepted', stateSeq: g.lastAppliedStateSeq + 1, playerId: g.myId, mode: g.mode,
+      state: 'playing', roundPhase: 'countdown', countdownElapsedMs: 1200, durSec: g.roundDurationSec,
+      remainingSec: g.roundDurationSec, ready: Array.from(g.readyPlayers), roster: g._serializePlayers()
+    }, 'host');
+  });
+  await g8.page.waitForFunction(() => window.__game.state === 'playing' && window.__game.roundPhase === 'countdown', null, { timeout: 15000 });
+  const menuMid = await g8.page.evaluate(() => ({
+    phase: window.__game.roundPhase,
+    passed: Date.now() - window.__game.countdownStartAt,
+    panelHidden: document.getElementById('ready-panel').classList.contains('hidden'),
+    rosterSize: window.__game.players.size
+  }));
+  assert.equal(menuMid.phase, 'countdown', 'Guest returning from menu must restore the countdown');
+  assert.ok(menuMid.passed >= 1100, 'Restored countdown must account for host elapsed time, got ' + menuMid.passed);
+  assert.equal(menuMid.panelHidden, true);
+  await g8.page.waitForFunction(() => window.__game.roundPhase === 'live' && window.__game.combatLive, null, { timeout: 8000 });
+  const menuLive = await g8.page.evaluate(() => ({
+    overlayHidden: document.getElementById('ready-overlay').classList.contains('hidden'),
+    rosterSize: window.__game.players.size
+  }));
+  assert.equal(menuLive.overlayHidden, true);
+  assert.equal(menuLive.rosterSize, 2, 'No duplicate players after menu-state countdown reconnect');
+  // give the async match setup time to settle and confirm it does not fall back to 'ready'
+  await g8.page.waitForTimeout(1500);
+  assert.equal(await g8.page.evaluate(() => window.__game.roundPhase), 'live', 'Async match setup must not reset the restored phase');
+
+  results.countdownReconnect = { midCountdown: mid, hostRemSec: +hostLive.remSec.toFixed(2), guestRemSec: +guestLive.remSec.toFixed(2), directLive: direct, fromMenu: menuMid };
+  await g8.ctx.close();
+  await h8.ctx.close();
 
   assert.equal(errors.length, 0, 'Zero pageerrors expected, got: ' + errors.join(' | '));
   console.log('V0.7 MULTIPLAYER PASSED:', JSON.stringify(results));

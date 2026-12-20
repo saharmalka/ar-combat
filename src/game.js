@@ -1270,6 +1270,45 @@ export class ARCombatGame {
     $('ready-count')?.classList.remove('go');
   }
 
+  // v0.7.0 review fix: restore the host's round phase for a reconnecting guest.
+  // Handles 'live', 'countdown' (resume the shared 3-2-1 from the host's elapsed time, or go
+  // straight to 'live' if the countdown already finished) and 'ready'/'loading'.
+  _restoreRoundPhaseFromReconnect(msg) {
+    if (this.state !== 'playing') return;
+    if (msg.roundPhase === 'live') {
+      this.roundPhase = 'live';
+      this.combatLive = true;
+      this.roundEndAt = Date.now() + Math.max(0, msg.remainingSec || 0) * 1000;
+      $('ready-overlay')?.classList.add('hidden');
+      $('ready-count')?.classList.remove('go');
+      return;
+    }
+    if (msg.roundPhase === 'countdown') {
+      clearInterval(this._readyRetry);
+      this._readyRetry = null;
+      const elapsed = Number.isFinite(msg.countdownElapsedMs) ? Math.max(0, msg.countdownElapsedMs) : 0;
+      if (elapsed >= COUNTDOWN_MS + 650) {
+        // Countdown already over on the host: join the live round with the host's remaining time.
+        this._goLive();
+        if (Number.isFinite(msg.remainingSec)) {
+          this.roundEndAt = Date.now() + Math.max(0, msg.remainingSec) * 1000;
+        }
+        return;
+      }
+      // Resume the countdown where the host is; the normal tick loop drives the rest and _goLive().
+      this.roundPhase = 'ready';
+      this._beginCountdown(Date.now() - elapsed);
+      this._updateCountdownUi();
+      return;
+    }
+    if (msg.roundPhase === 'ready' || msg.roundPhase === 'loading') {
+      if (this.roundPhase === 'ready' || this.roundPhase === 'loading') {
+        this._renderReadyList();
+        if (this.localReady) this._updateReadyWaitingStatus();
+      }
+    }
+  }
+
   _requestMotionFromGesture() {
     try { this.input.requestGyroPermission().catch(() => {}); } catch {}
   }
@@ -2427,6 +2466,10 @@ export class ARCombatGame {
       const remainingSec = this.combatLive && this.roundEndAt
         ? Math.max(0, Math.ceil((this.roundEndAt - Date.now()) / 1000))
         : this.roundDurationSec;
+      // v0.7.0 review fix: relative countdown progress (clock-skew safe across devices)
+      const countdownElapsedMs = this.roundPhase === 'countdown'
+        ? Math.max(0, Date.now() - (this.countdownStartAt || Date.now()))
+        : undefined;
 
       this.net.send({
         t: 'reconnect_accepted',
@@ -2436,6 +2479,7 @@ export class ARCombatGame {
         mode: this.mode,
         state: this.state,
         roundPhase: this.roundPhase,
+        countdownElapsedMs,
         durSec: this.roundDurationSec,
         remainingSec,
         ready: Array.from(this.readyPlayers),
@@ -2481,17 +2525,17 @@ export class ARCombatGame {
       if (msg.durSec) this.roundDurationSec = msg.durSec;
       if (msg.state === 'playing') {
         if (this.state === 'playing') {
-          if (msg.roundPhase === 'live') {
-            this.roundPhase = 'live';
-            this.combatLive = true;
-            this.roundEndAt = Date.now() + Math.max(0, msg.remainingSec || 0) * 1000;
-            $('ready-overlay')?.classList.add('hidden');
-          } else if (msg.roundPhase === 'ready') {
-            this._renderReadyList();
-            if (this.localReady) this._updateReadyWaitingStatus();
-          }
+          this._restoreRoundPhaseFromReconnect(msg);
         } else {
-          this._startMatch(msg.durSec);
+          // Guest is back in the menu/lobby while the host is already in a match:
+          // set the match up first (async camera load), then restore the host's round phase.
+          const snap = { ...msg };
+          Promise.resolve(this._startMatch(msg.durSec)).then(() => {
+            if (this.state !== 'playing' || this.net.role !== 'guest') return;
+            this.readyPlayers = new Set(snap.ready || Array.from(this.readyPlayers));
+            this._restoreRoundPhaseFromReconnect(snap);
+            this._updateHud();
+          });
         }
       } else if (msg.state === 'ended') {
         this._showRoundEnd();
