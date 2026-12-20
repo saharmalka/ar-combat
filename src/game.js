@@ -9,9 +9,18 @@ import { CameraFeed } from './camera.js';
 import { PersonDetector, classifyShirtColorDetailed } from './aiDetector.js';
 import { InputController, needsMotionPermission } from './input.js';
 import { WebXRController } from './webxr.js';
+import QRCode from 'qrcode';
 import { NetManager } from './net.js';
 
-export const APP_VERSION = 'v0.5.0';
+export const APP_VERSION = 'v0.7.0';
+export const MAX_ROOM_PLAYERS = 6;
+const SESSION_STORAGE_KEY = 'ar_combat_session_v1';
+
+/** Monotonic stateSeq guard: ignore out-of-order / stale host state snapshots. */
+export function shouldApplyStateSeq(incomingSeq, lastAppliedSeq) {
+  if (typeof incomingSeq !== 'number' || !Number.isFinite(incomingSeq)) return true;
+  return incomingSeq > (lastAppliedSeq || 0);
+}
 
 // ---------------------------------------------------------------------------
 // v0.4.0 stabilization helpers (exported for automated tests)
@@ -185,7 +194,25 @@ export class ARCombatGame {
     this._uncertainToastAt = 0;
     this.lastPvpResolution = null;
 
+    // v0.7.0: sequenced state sync, reconnect grace window, deep-link join
+    this.stateSeq = 0;
+    this.lastAppliedStateSeq = 0;
+    this.reconnectToken = null;
+    this._activeRoomCode = null;
+    this.reconnectGraceMs = 20000;
+    this.reconnectMaxAttempts = 5;
+    this.reconnectBaseDelayMs = 800;
+    this._graceTimers = new Map();
+    this._connToPlayer = new Map();
+    this._playerToConn = new Map();
+    this._reconnecting = false;
+    this._reconnectAttempt = 0;
+    this._reconnectTimer = null;
+    this._rejectedByHost = false;
+    this._deepLinkRoom = null;
+
     this._initUI();
+    this._initDeepLinkJoin();
     this._initNetHandlers();
     this._checkOrientation();
     window.addEventListener('resize', () => this._checkOrientation());
@@ -281,9 +308,17 @@ export class ARCombatGame {
       this._requestMotionFromGesture();
       sound.unlock();
       this._setMenuError('');
+      this._cancelGuestReconnect();
+      this._clearAllGraceTimers();
+      this._connToPlayer.clear();
+      this._playerToConn.clear();
+      this.stateSeq = 0;
+      this.lastAppliedStateSeq = 0;
+      this._rejectedByHost = false;
       try {
         const code = await this.net.hostRoom();
         this.isMultiplayer = true;
+        this._activeRoomCode = code;
         this.myId = this.net.peerId;
         this.hostId = this.myId;
         this.players.clear();
@@ -297,32 +332,12 @@ export class ARCombatGame {
     $('btn-join-room').onclick = async () => {
       this._requestMotionFromGesture();
       sound.unlock();
-      this._setMenuError('');
       const code = $('inp-room-code').value.trim();
-      try {
-        await this.net.joinRoom(code);
-        this.isMultiplayer = true;
-        this.myId = this.net.peerId;
-        this.net.send({
-          t: 'join',
-          id: this.myId,
-          name: this.playerName,
-          shirtColor: this.shirtColor
-        });
-        this._showLobbyRoom(code, false);
-      } catch (err) {
-        this._setMenuError(err.message || 'שגיאה בהצטרפות לחדר');
-      }
+      await this._joinRoomByCode(code);
     };
 
     $('btn-leave-room').onclick = () => {
-      this.net.disconnect();
-      this.isMultiplayer = false;
-      this.hostId = null;
-      this.players.clear();
-      $('lobby-room').classList.add('hidden');
-      $('lobby-idle').classList.remove('hidden');
-      this._setMenuFlowStep('menu');
+      this._leaveMultiplayerRoom(true);
     };
 
     const copyBtn = $('btn-copy-code');
@@ -330,28 +345,49 @@ export class ARCombatGame {
       copyBtn.onclick = async () => {
         const code = ($('lobby-code')?.textContent || this.net.roomCode || '').trim();
         if (!code || code === '----') return;
-        let ok = false;
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(code);
-            ok = true;
-          }
-        } catch {}
-        if (!ok) {
-          try {
-            const ta = document.createElement('textarea');
-            ta.value = code;
-            ta.style.position = 'fixed';
-            ta.style.opacity = '0';
-            document.body.appendChild(ta);
-            ta.select();
-            ok = document.execCommand('copy');
-            ta.remove();
-          } catch {}
-        }
+        const ok = await this._copyText(code);
         copyBtn.textContent = ok ? '✓ הועתק!' : 'קוד: ' + code;
         clearTimeout(this._copyTimer);
         this._copyTimer = setTimeout(() => { copyBtn.textContent = '📋 העתק קוד'; }, 1800);
+      };
+    }
+
+    const copyLinkBtn = $('btn-copy-link');
+    if (copyLinkBtn) {
+      copyLinkBtn.onclick = async () => {
+        const code = ($('lobby-code')?.textContent || this.net.roomCode || '').trim();
+        if (!code || code === '----') return;
+        const url = this._buildRoomJoinUrl(code);
+        this._lastCopiedLink = url;
+        const ok = await this._copyText(url);
+        copyLinkBtn.textContent = ok ? '✓ הועתק!' : 'קישור מוכן';
+        clearTimeout(this._copyLinkTimer);
+        this._copyLinkTimer = setTimeout(() => { copyLinkBtn.textContent = '🔗 העתק קישור'; }, 1800);
+      };
+    }
+
+    const btnRecRetry = $('btn-reconnect-retry');
+    if (btnRecRetry) {
+      btnRecRetry.onclick = () => {
+        if (!this._reconnecting) return;
+        clearTimeout(this._reconnectTimer);
+        this._attemptGuestReconnect();
+      };
+    }
+    const btnRecMenu = $('btn-reconnect-menu');
+    if (btnRecMenu) {
+      btnRecMenu.onclick = () => {
+        this._cancelGuestReconnect();
+        this._leaveMultiplayerRoom(false);
+        this.exitToMenu();
+      };
+    }
+    const btnHostDcMenu = $('btn-host-dc-menu');
+    if (btnHostDcMenu) {
+      btnHostDcMenu.onclick = () => {
+        $('host-disconnect-modal')?.classList.add('hidden');
+        this._leaveMultiplayerRoom(false);
+        this.exitToMenu();
       };
     }
 
@@ -382,7 +418,7 @@ export class ARCombatGame {
       if (this.net.role === 'host') {
         this._hostEnforceUniqueColors();
         const durSec = this.roundMinutes * 60;
-        this.net.send({ t: 'start', mode: this.mode, durSec, roster: this._serializePlayers() });
+        this.net.send({ t: 'start', stateSeq: this._nextStateSeq(), mode: this.mode, durSec, roster: this._serializePlayers() });
         this._startMatch(durSec);
       }
     };
@@ -464,37 +500,335 @@ export class ARCombatGame {
     });
   }
 
+  setReconnectConfig({ graceMs, maxAttempts, baseDelayMs } = {}) {
+    if (typeof graceMs === 'number' && graceMs >= 100) this.reconnectGraceMs = graceMs;
+    if (typeof maxAttempts === 'number' && maxAttempts >= 1) this.reconnectMaxAttempts = maxAttempts;
+    if (typeof baseDelayMs === 'number' && baseDelayMs >= 50) this.reconnectBaseDelayMs = baseDelayMs;
+  }
+
+  _nextStateSeq() {
+    this.stateSeq = (this.stateSeq || 0) + 1;
+    return this.stateSeq;
+  }
+
+  _acceptStateSeq(msg) {
+    if (!shouldApplyStateSeq(msg?.stateSeq, this.lastAppliedStateSeq)) return false;
+    if (typeof msg?.stateSeq === 'number') this.lastAppliedStateSeq = msg.stateSeq;
+    return true;
+  }
+
+  _genReconnectToken() {
+    try {
+      if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+    } catch {}
+    return 'rt-' + Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
+  }
+
+  _saveSession() {
+    try {
+      if (!this.isMultiplayer || this.net.role !== 'guest' || !this._activeRoomCode) return;
+      sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
+        roomCode: this._activeRoomCode,
+        reconnectToken: this.reconnectToken,
+        playerId: this.myId,
+        name: this.playerName,
+        shirtColor: this.shirtColor
+      }));
+    } catch {}
+  }
+
+  _clearSession() {
+    try { sessionStorage.removeItem(SESSION_STORAGE_KEY); } catch {}
+  }
+
+  _buildRoomJoinUrl(code) {
+    const url = new URL(window.location.href);
+    url.search = '';
+    url.hash = '';
+    url.searchParams.set('room', String(code));
+    return url.toString();
+  }
+
+  async _copyText(text) {
+    let ok = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch {}
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        ta.remove();
+      } catch {}
+    }
+    return ok;
+  }
+
+  async _renderLobbyQr(code) {
+    const wrap = $('lobby-qr-wrap');
+    const canvas = $('lobby-qr-canvas');
+    const urlEl = $('lobby-join-url');
+    if (!wrap || !canvas) return;
+    const joinUrl = this._buildRoomJoinUrl(code);
+    wrap.classList.remove('hidden');
+    if (urlEl) urlEl.textContent = joinUrl;
+    canvas.dataset.qrUrl = joinUrl;
+    try {
+      await QRCode.toCanvas(canvas, joinUrl, {
+        width: 112,
+        margin: 1,
+        color: { dark: '#070b12', light: '#ffffff' }
+      });
+    } catch {}
+  }
+
+  _initDeepLinkJoin() {
+    try {
+      const room = (new URLSearchParams(window.location.search).get('room') || '').trim();
+      if (/^\d{4}$/.test(room)) {
+        this._deepLinkRoom = room;
+        const inp = $('inp-room-code');
+        if (inp) inp.value = room;
+        const codeEl = $('deeplink-room-code');
+        if (codeEl) codeEl.textContent = room;
+        $('deeplink-join-banner')?.classList.remove('hidden');
+      }
+    } catch {}
+
+    const joinBtn = $('btn-deeplink-join');
+    if (joinBtn) {
+      joinBtn.onclick = async () => {
+        this._requestMotionFromGesture();
+        sound.unlock();
+        const code = ($('inp-room-code')?.value || this._deepLinkRoom || '').trim();
+        await this._joinRoomByCode(code);
+      };
+    }
+    const dismissBtn = $('btn-deeplink-dismiss');
+    if (dismissBtn) {
+      dismissBtn.onclick = () => $('deeplink-join-banner')?.classList.add('hidden');
+    }
+  }
+
+  async _joinRoomByCode(code) {
+    this._setMenuError('');
+    this._cancelGuestReconnect();
+    this._rejectedByHost = false;
+    this.lastAppliedStateSeq = 0;
+    try {
+      this.reconnectToken = this._genReconnectToken();
+      await this.net.joinRoom(code);
+      this.isMultiplayer = true;
+      this._activeRoomCode = String(code).trim();
+      this.myId = this.net.peerId;
+      this._saveSession();
+      this.net.send({
+        t: 'join',
+        id: this.myId,
+        name: this.playerName,
+        shirtColor: this.shirtColor,
+        reconnectToken: this.reconnectToken
+      });
+      $('deeplink-join-banner')?.classList.add('hidden');
+      this._showLobbyRoom(this._activeRoomCode, false);
+    } catch (err) {
+      this._clearSession();
+      this._setMenuError(err.message || 'שגיאה בהצטרפות לחדר');
+    }
+  }
+
+  _leaveMultiplayerRoom(sendLeave = true) {
+    this._cancelGuestReconnect();
+    this._clearAllGraceTimers();
+    if (sendLeave && this.isMultiplayer && this.net.role === 'guest') {
+      try { this.net.send({ t: 'leave', id: this.myId }); } catch {}
+    }
+    this.net.disconnect({ intentional: true });
+    this._clearSession();
+    this.isMultiplayer = false;
+    this._activeRoomCode = null;
+    this.reconnectToken = null;
+    this.hostId = null;
+    this.players.clear();
+    this.readyPlayers.clear();
+    this._connToPlayer.clear();
+    this._playerToConn.clear();
+    this.stateSeq = 0;
+    this.lastAppliedStateSeq = 0;
+    $('lobby-room')?.classList.add('hidden');
+    $('lobby-qr-wrap')?.classList.add('hidden');
+    $('lobby-idle')?.classList.remove('hidden');
+    this._setMenuFlowStep('menu');
+  }
+
+  _clearAllGraceTimers() {
+    for (const t of this._graceTimers.values()) clearTimeout(t);
+    this._graceTimers.clear();
+  }
+
+  _resolvePlayerId(fromPid) {
+    return this._connToPlayer.get(fromPid) || fromPid;
+  }
+
+  _sendToPlayer(playerId, msg) {
+    const targetConn = this._playerToConn.get(playerId) || playerId;
+    this.net.send(msg, targetConn);
+  }
+
+  _broadcastRoster(extra = {}) {
+    if (this.net.role !== 'host') return;
+    this.net.send({
+      t: 'roster',
+      stateSeq: this._nextStateSeq(),
+      mode: this.mode,
+      roster: this._serializePlayers(),
+      ...extra
+    });
+  }
+
+  _hostStartGraceWindow(pid) {
+    const p = this.players.get(pid);
+    if (!p) return;
+    p.status = 'reconnecting';
+    p.connected = false;
+    clearTimeout(this._graceTimers.get(pid));
+    this._graceTimers.set(pid, setTimeout(() => {
+      this._hostFinalizeDisconnect(pid);
+    }, this.reconnectGraceMs));
+    this._renderLobbyPlayers();
+    this._renderReadyList();
+    this._broadcastRoster();
+  }
+
+  _hostFinalizeDisconnect(pid) {
+    clearTimeout(this._graceTimers.get(pid));
+    this._graceTimers.delete(pid);
+    const p = this.players.get(pid);
+    if (!p) return;
+    const oldConn = this._playerToConn.get(pid);
+    if (oldConn) this._connToPlayer.delete(oldConn);
+    this._playerToConn.delete(pid);
+    this.players.delete(pid);
+    this.readyPlayers.delete(pid);
+    if (this._pendingReady) this._pendingReady.delete(pid);
+    this.rematchRequests.delete(pid);
+
+    this._renderLobbyPlayers();
+    this._refreshShirtSwatches();
+    this._renderReadyList();
+    this._broadcastRoster({ leftPlayerId: pid, leftPlayerName: p.name });
+    this._toast(`${p.name} התנתק מהחדר`);
+
+    if (this.state === 'playing') {
+      if (this.roundPhase === 'ready' || this.roundPhase === 'loading') {
+        this._hostCheckAllReady();
+      } else if (this.mode === 'pvp' && this.players.size <= 1) {
+        this._toast('כל היריבים התנתקו — הסיבוב הסתיים');
+        this.net.send({ t: 'round_end', stateSeq: this._nextStateSeq(), reason: 'opponents_left', roster: this._serializePlayers() });
+        this._showRoundEnd();
+      }
+    }
+  }
+
+  _cancelGuestReconnect() {
+    this._reconnecting = false;
+    this._reconnectAttempt = 0;
+    clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = null;
+    $('reconnect-banner')?.classList.add('hidden');
+  }
+
+  _updateReconnectBanner(attempt, maxAttempts) {
+    const el = $('reconnect-status-text');
+    if (el) el.textContent = `החיבור אבד — מתחבר מחדש לחדר… (ניסיון ${attempt}/${maxAttempts})`;
+    $('reconnect-banner')?.classList.remove('hidden');
+  }
+
+  _startGuestReconnect(reason) {
+    if (this._reconnecting || this._rejectedByHost) return;
+    if (!this.isMultiplayer || !this._activeRoomCode) return;
+    this._reconnecting = true;
+    this._reconnectAttempt = 0;
+    this._updateReconnectBanner(1, this.reconnectMaxAttempts);
+    const delay = reason === 'host_closed' ? Math.min(250, this.reconnectBaseDelayMs) : Math.min(350, this.reconnectBaseDelayMs);
+    clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = setTimeout(() => this._attemptGuestReconnect(), delay);
+  }
+
+  async _attemptGuestReconnect() {
+    if (!this._reconnecting || !this._activeRoomCode) return;
+    this._reconnectAttempt += 1;
+    if (this._reconnectAttempt > this.reconnectMaxAttempts) {
+      this._onHostPermanentlyDisconnected();
+      return;
+    }
+    this._updateReconnectBanner(this._reconnectAttempt, this.reconnectMaxAttempts);
+    try {
+      await this.net.joinRoom(this._activeRoomCode);
+      if (!this._reconnecting) return;
+      this.net.send({
+        t: 'reconnect',
+        token: this.reconnectToken,
+        playerId: this.myId,
+        name: this.playerName,
+        shirtColor: this.shirtColor
+      });
+    } catch {
+      if (!this._reconnecting) return;
+      if (this._reconnectAttempt >= this.reconnectMaxAttempts) {
+        this._onHostPermanentlyDisconnected();
+        return;
+      }
+      const backoff = Math.min(5000, this.reconnectBaseDelayMs * Math.pow(2, this._reconnectAttempt - 1));
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = setTimeout(() => this._attemptGuestReconnect(), backoff);
+    }
+  }
+
+  _onHostPermanentlyDisconnected() {
+    this._cancelGuestReconnect();
+    clearInterval(this._readyRetry);
+    this._leaveMultiplayerRoom(false);
+    this.exitToMenu();
+    $('host-disconnect-modal')?.classList.remove('hidden');
+  }
+
   _initNetHandlers() {
     this.net.setHandlers({
-      onPeerJoin: () => {
+      onPeerJoin: () => {},
+      onPeerLeave: (fromPid, reason) => {
         if (this.net.role === 'host') {
-          this.net.send({ t: 'roster', mode: this.mode, roster: this._serializePlayers() });
-        }
-      },
-      onPeerLeave: (pid) => {
-        if (this.net.role === 'host') {
-          this.players.delete(pid);
-          this.readyPlayers.delete(pid);
-          this._renderLobbyPlayers();
-          this._refreshShirtSwatches();
-          if (this.state === 'playing') this._hostCheckAllReady();
-          this.net.send({ t: 'roster', mode: this.mode, roster: this._serializePlayers() });
-        } else if (pid === 'host') {
-          this._toast('המארח התנתק מהחדר');
-          this.exitToMenu();
+          const pid = this._resolvePlayerId(fromPid);
+          if (this._connToPlayer.get(fromPid) === pid) this._connToPlayer.delete(fromPid);
+          if (this._playerToConn.get(pid) === fromPid) this._playerToConn.delete(pid);
+          if (!this.players.has(pid)) return;
+          this._hostStartGraceWindow(pid);
+        } else if (fromPid === 'host') {
+          if (this._rejectedByHost) return;
+          this._startGuestReconnect(reason);
         }
       },
       onMessage: (msg, fromPid) => this._handleNetMessage(msg, fromPid)
     });
   }
 
-  _registerPlayer(id, name, shirtColor, isHost = false) {
+  _registerPlayer(id, name, shirtColor, isHost = false, reconnectToken = null) {
     this.players.set(id, {
       id,
       name: name || 'שחקן',
       shirtColor: shirtColor || 'red',
       isHost: Boolean(isHost),
       connected: true,
+      status: 'connected',
+      reconnectToken: reconnectToken || null,
       hp: MAX_HP,
       shield: MAX_SHIELD,
       kills: 0,
@@ -506,14 +840,18 @@ export class ARCombatGame {
   }
 
   _serializePlayers() {
-    return Array.from(this.players.values());
+    return Array.from(this.players.values()).map((p) => {
+      const { reconnectToken, ...pub } = p;
+      return pub;
+    });
   }
 
   _applyRoster(list) {
     this.players.clear();
     let foundHost = null;
     for (const p of list) {
-      this.players.set(p.id, { ...p, connected: p.connected !== false });
+      const status = p.status || (p.connected === false ? 'disconnected' : 'connected');
+      this.players.set(p.id, { ...p, status, connected: status === 'connected' });
       if (p.isHost) foundHost = p.id;
     }
     this.hostId = foundHost || (list[0] ? list[0].id : this.hostId);
@@ -522,8 +860,13 @@ export class ARCombatGame {
       this.hp = me.hp;
       this.shield = me.shield;
       this.alive = me.alive;
+      if (me.shirtColor && me.shirtColor !== this.shirtColor) {
+        this.shirtColor = me.shirtColor;
+        this._saveSession();
+      }
     }
     this._renderLobbyPlayers();
+    this._renderReadyList();
     this._updateHud();
   }
 
@@ -548,8 +891,12 @@ export class ARCombatGame {
     }
     const countPill = $('lobby-count-pill');
     if (countPill) {
-      const n = Math.max(1, this.players.size);
-      countPill.textContent = `● ${n} מחוברים`;
+      const all = Array.from(this.players.values());
+      const connCount = all.filter((p) => p.status !== 'reconnecting' && p.connected !== false).length || Math.max(1, all.length);
+      const recCount = all.filter((p) => p.status === 'reconnecting').length;
+      countPill.textContent = recCount > 0
+        ? `● ${connCount} מחוברים · ↻ ${recCount} מתחבר מחדש`
+        : `● ${connCount} מחוברים`;
     }
   }
 
@@ -559,6 +906,13 @@ export class ARCombatGame {
     $('lobby-code').textContent = code;
     const copyBtn = $('btn-copy-code');
     if (copyBtn) copyBtn.textContent = '📋 העתק קוד';
+    const copyLinkBtn = $('btn-copy-link');
+    if (copyLinkBtn) copyLinkBtn.textContent = '🔗 העתק קישור';
+    if (isHost) {
+      this._renderLobbyQr(code);
+    } else {
+      $('lobby-qr-wrap')?.classList.add('hidden');
+    }
     $('btn-start-match').classList.toggle('hidden', !isHost);
     $('lobby-wait-msg').classList.toggle('hidden', isHost);
     this._setMenuFlowStep('lobby');
@@ -573,17 +927,23 @@ export class ARCombatGame {
     for (const p of this.players.values()) {
       const sw = SHIRT_COLORS.find((c) => c.id === p.shirtColor) || SHIRT_COLORS[0];
       const isHost = Boolean(p.isHost || (this.hostId && p.id === this.hostId));
+      const status = p.status || (p.connected === false ? 'disconnected' : 'connected');
+      const statusHtml = status === 'reconnecting'
+        ? '<span class="status-badge reconnecting">↻ מתחבר מחדש</span>'
+        : status === 'disconnected'
+          ? '<span class="status-badge disconnected">✕ מנותק</span>'
+          : '<span class="status-badge connected">● מחובר</span>';
       const row = document.createElement('div');
       row.className = 'lobby-player-item';
+      row.dataset.playerId = p.id;
+      row.dataset.status = status;
       row.innerHTML = `
         <div class="lp-main">
           <strong>${this._esc(p.name)}${p.id === this.myId ? ' (אתה)' : ''}</strong>
           <span class="role-badge ${isHost ? 'host' : 'guest'}">${isHost ? '★ מארח' : '● אורח'}</span>
         </div>
         <div class="lp-badges">
-          ${p.connected === false
-            ? '<span class="status-badge disconnected">✕ מנותק</span>'
-            : '<span class="status-badge connected">● מחובר</span>'}
+          ${statusHtml}
           <span><i class="swatch-dot" style="background:${sw.hex}"></i>${sw.label}</span>
         </div>`;
       el.appendChild(row);
@@ -805,7 +1165,13 @@ export class ARCombatGame {
     el.innerHTML = Array.from(this.players.values()).map((p) => {
       const rdy = this.readyPlayers.has(p.id);
       const isHost = Boolean(p.isHost || (this.hostId && p.id === this.hostId));
-      return `<div class="ready-player ${rdy ? 'ok' : ''}"><span>${this._esc(p.name)}${p.id === this.myId ? ' (אתה)' : ''}${isHost ? ' ★' : ''}</span><span>${rdy ? '✓ מוכן' : '⏳ ממתין...'}</span></div>`;
+      const status = p.status || (p.connected === false ? 'disconnected' : 'connected');
+      const stateLabel = status === 'reconnecting'
+        ? '<span class="status-badge reconnecting">↻ מתחבר מחדש</span>'
+        : status === 'disconnected'
+          ? '<span class="status-badge disconnected">✕ מנותק</span>'
+          : (rdy ? '✓ מוכן' : '⏳ ממתין...');
+      return `<div class="ready-player ${rdy && status === 'connected' ? 'ok' : ''}"><span>${this._esc(p.name)}${p.id === this.myId ? ' (אתה)' : ''}${isHost ? ' ★' : ''}</span><span>${stateLabel}</span></div>`;
     }).join('');
   }
 
@@ -848,7 +1214,7 @@ export class ARCombatGame {
     if (this.roundPhase !== 'ready' && this.roundPhase !== 'loading') return;
     const ids = Array.from(this.players.keys());
     const allReady = ids.length > 0 && ids.every((id) => this.readyPlayers.has(id));
-    this.net.send({ t: 'ready_state', ready: Array.from(this.readyPlayers) });
+    this.net.send({ t: 'ready_state', stateSeq: this._nextStateSeq(), ready: Array.from(this.readyPlayers) });
     this._updateReadyWaitingStatus();
     if (allReady && this.localReady) {
       const startAt = Date.now();
@@ -904,20 +1270,63 @@ export class ARCombatGame {
     $('ready-count')?.classList.remove('go');
   }
 
+  // v0.7.0 review fix: restore the host's round phase for a reconnecting guest.
+  // Handles 'live', 'countdown' (resume the shared 3-2-1 from the host's elapsed time, or go
+  // straight to 'live' if the countdown already finished) and 'ready'/'loading'.
+  _restoreRoundPhaseFromReconnect(msg) {
+    if (this.state !== 'playing') return;
+    if (msg.roundPhase === 'live') {
+      this.roundPhase = 'live';
+      this.combatLive = true;
+      this.roundEndAt = Date.now() + Math.max(0, msg.remainingSec || 0) * 1000;
+      $('ready-overlay')?.classList.add('hidden');
+      $('ready-count')?.classList.remove('go');
+      return;
+    }
+    if (msg.roundPhase === 'countdown') {
+      clearInterval(this._readyRetry);
+      this._readyRetry = null;
+      const elapsed = Number.isFinite(msg.countdownElapsedMs) ? Math.max(0, msg.countdownElapsedMs) : 0;
+      if (elapsed >= COUNTDOWN_MS + 650) {
+        // Countdown already over on the host: join the live round with the host's remaining time.
+        this._goLive();
+        if (Number.isFinite(msg.remainingSec)) {
+          this.roundEndAt = Date.now() + Math.max(0, msg.remainingSec) * 1000;
+        }
+        return;
+      }
+      // Resume the countdown where the host is; the normal tick loop drives the rest and _goLive().
+      this.roundPhase = 'ready';
+      this._beginCountdown(Date.now() - elapsed);
+      this._updateCountdownUi();
+      return;
+    }
+    if (msg.roundPhase === 'ready' || msg.roundPhase === 'loading') {
+      if (this.roundPhase === 'ready' || this.roundPhase === 'loading') {
+        this._renderReadyList();
+        if (this.localReady) this._updateReadyWaitingStatus();
+      }
+    }
+  }
+
   _requestMotionFromGesture() {
     try { this.input.requestGyroPermission().catch(() => {}); } catch {}
   }
 
   _updateGyroUi(force) {
     const now = performance.now();
-    if (!force && this._lastGyroUi && now - this._lastGyroUi < 300) return;
-    this._lastGyroUi = now;
     const inp = this.input;
     const banner = $('btn-enable-gyro');
-    const status = $('gyro-status');
-    const isTouch = (navigator.maxTouchPoints || 0) > 0 || 'ontouchstart' in window;
+    // Compute sensor recency before the throttle so a visible "enable gyro" banner can hide
+    // on the very first frame sensor data arrives, even when frames are slow (~250ms/frame under load).
     const recent = inp.gyroActive && now - inp.lastOrientationAt < 1500;
     const fallback = inp.motionFallbackActive;
+    const bannerVisible = !banner.classList.contains('hidden');
+    const mustHideBanner = bannerVisible && (recent || fallback);
+    if (!force && !mustHideBanner && this._lastGyroUi && now - this._lastGyroUi < 300) return;
+    this._lastGyroUi = now;
+    const status = $('gyro-status');
+    const isTouch = (navigator.maxTouchPoints || 0) > 0 || 'ontouchstart' in window;
     const elapsed = now - (this._matchStartedAt || now);
     let showBanner = false;
     let sub = 'כדי שהרחפנים והנשקים יישארו במקום בחדר כשמסובבים את הטלפון';
@@ -969,7 +1378,7 @@ export class ARCombatGame {
       if (this.net.role === 'guest') this.net.send({ t: 'color_change', shirtColor: colorId });
       else if (this.net.role === 'host') {
         this._renderLobbyPlayers();
-        this.net.send({ t: 'roster', mode: this.mode, roster: this._serializePlayers() });
+        this._broadcastRoster();
       }
     }
     this._refreshShirtSwatches();
@@ -1062,7 +1471,7 @@ export class ARCombatGame {
       p.kills = 0; p.deaths = 0; p.streak = 0; p.hp = MAX_HP; p.shield = MAX_SHIELD; p.alive = true; p.respawnAt = 0;
     }
     this.rematchRequests = new Set();
-    this.net.send({ t: 'start', mode: this.mode, durSec, roster: this._serializePlayers() });
+    this.net.send({ t: 'start', stateSeq: this._nextStateSeq(), mode: this.mode, durSec, roster: this._serializePlayers() });
     this._startMatch(durSec);
   }
 
@@ -1090,6 +1499,8 @@ export class ARCombatGame {
   }
 
   exitToMenu() {
+    clearInterval(this._readyRetry);
+    this._readyRetry = null;
     this.state = 'menu';
     this.roundPhase = 'idle';
     this.combatLive = false;
@@ -1651,7 +2062,7 @@ export class ARCombatGame {
         p.shield = MAX_SHIELD;
         p.respawnAt = 0;
         if (targetId === this.myId) this._onLocalRespawn();
-        this.net.send({ t: 'respawn', playerId: targetId, roster: this._serializePlayers() });
+        this.net.send({ t: 'respawn', stateSeq: this._nextStateSeq(), playerId: targetId, roster: this._serializePlayers() });
         this._updateHud();
       }, RESPAWN_SECONDS * 1000);
     }
@@ -1799,7 +2210,7 @@ export class ARCombatGame {
         }, 1600);
       }
       if (this.isMultiplayer) {
-        this.net.send({ t: 'roster', mode: this.mode, roster: this._serializePlayers() });
+        this._broadcastRoster();
       }
     } else {
       this.scene3d.upsertEnemy(e);
@@ -1881,7 +2292,7 @@ export class ARCombatGame {
         if (!p || p.alive) return;
         p.alive = true; p.hp = MAX_HP; p.shield = MAX_SHIELD; p.respawnAt = 0;
         if (targetId === this.myId) this._onLocalRespawn();
-        this.net.send({ t: 'respawn', playerId: targetId, roster: this._serializePlayers() });
+        this.net.send({ t: 'respawn', stateSeq: this._nextStateSeq(), playerId: targetId, roster: this._serializePlayers() });
         this._updateHud();
       }, RESPAWN_SECONDS * 1000);
     }
@@ -1950,7 +2361,7 @@ export class ARCombatGame {
       if (kind === 'shield') p.shield = Math.min(MAX_SHIELD, p.shield + 50);
       else p.hp = Math.min(MAX_HP, p.hp + 50);
     }
-    this.net.send({ t: 'pickup_applied', playerId, kind, roster: this._serializePlayers() });
+    this.net.send({ t: 'pickup_applied', stateSeq: this._nextStateSeq(), playerId, kind, roster: this._serializePlayers() });
     this._updateHud();
     return true;
   }
@@ -1981,30 +2392,170 @@ export class ARCombatGame {
   // --- Network Message Handling ---
   _handleNetMessage(msg, fromPid) {
     if (!msg || !msg.t) return;
+    const resolvedPid = this.net.role === 'host' ? this._resolvePlayerId(fromPid) : fromPid;
+
     if (msg.t === 'join' && this.net.role === 'host') {
       const pid = fromPid || msg.id;
+      // Reject late joins once a match is already in progress
+      if (this.state === 'playing') {
+        this.net.send({ t: 'room_rejected', reason: 'in_progress', message: 'המשחק כבר התחיל' }, fromPid);
+        setTimeout(() => this.net.closeGuestConn(fromPid), 60);
+        return;
+      }
+      // Reject when room is full
+      if (!this.players.has(pid) && this.players.size >= MAX_ROOM_PLAYERS) {
+        this.net.send({ t: 'room_rejected', reason: 'room_full', message: 'החדר מלא' }, fromPid);
+        setTimeout(() => this.net.closeGuestConn(fromPid), 60);
+        return;
+      }
       const taken = Array.from(this.players.values()).filter((p) => p.id !== pid).map((p) => p.shirtColor);
       const color = pickFreeShirtColor(msg.shirtColor, taken);
-      if (!this.players.has(pid)) this._registerPlayer(pid, msg.name, color);
-      else { const p = this.players.get(pid); p.name = msg.name || p.name; p.shirtColor = color; }
+      if (!this.players.has(pid)) {
+        this._registerPlayer(pid, msg.name, color, false, msg.reconnectToken || null);
+      } else {
+        const p = this.players.get(pid);
+        p.name = msg.name || p.name;
+        p.shirtColor = color;
+        p.status = 'connected';
+        p.connected = true;
+        if (msg.reconnectToken) p.reconnectToken = msg.reconnectToken;
+      }
+      this._connToPlayer.set(fromPid, pid);
+      this._playerToConn.set(pid, fromPid);
       if (color !== msg.shirtColor) {
-        this.net.send({ t: 'color_assigned', playerId: pid, shirtColor: color, reason: 'taken' }, pid);
+        this._sendToPlayer(pid, { t: 'color_assigned', playerId: pid, shirtColor: color, reason: 'taken' });
       }
       this._renderLobbyPlayers();
       this._refreshShirtSwatches();
-      this.net.send({ t: 'roster', mode: this.mode, roster: this._serializePlayers() });
+      this._broadcastRoster();
       return;
     }
+
+    if (msg.t === 'reconnect' && this.net.role === 'host') {
+      let existing = null;
+      if (msg.token) {
+        for (const p of this.players.values()) {
+          if (!p.isHost && p.reconnectToken && p.reconnectToken === msg.token) {
+            existing = p;
+            break;
+          }
+        }
+      }
+      if (!existing && msg.playerId && this.players.has(msg.playerId) && !this.players.get(msg.playerId).isHost) {
+        const cand = this.players.get(msg.playerId);
+        if (!cand.reconnectToken || cand.reconnectToken === msg.token) existing = cand;
+      }
+      if (!existing) {
+        this.net.send({
+          t: 'room_rejected',
+          reason: 'session_expired',
+          message: 'פג תוקף החיבור מחדש — החדר המשיך בלעדיך'
+        }, fromPid);
+        setTimeout(() => this.net.closeGuestConn(fromPid), 60);
+        return;
+      }
+      clearTimeout(this._graceTimers.get(existing.id));
+      this._graceTimers.delete(existing.id);
+      const oldConn = this._playerToConn.get(existing.id);
+      if (oldConn && oldConn !== fromPid) this._connToPlayer.delete(oldConn);
+      this._connToPlayer.set(fromPid, existing.id);
+      this._playerToConn.set(existing.id, fromPid);
+      existing.status = 'connected';
+      existing.connected = true;
+
+      const remainingSec = this.combatLive && this.roundEndAt
+        ? Math.max(0, Math.ceil((this.roundEndAt - Date.now()) / 1000))
+        : this.roundDurationSec;
+      // v0.7.0 review fix: relative countdown progress (clock-skew safe across devices)
+      const countdownElapsedMs = this.roundPhase === 'countdown'
+        ? Math.max(0, Date.now() - (this.countdownStartAt || Date.now()))
+        : undefined;
+
+      this.net.send({
+        t: 'reconnect_accepted',
+        stateSeq: this._nextStateSeq(),
+        playerId: existing.id,
+        roomCode: this.net.roomCode,
+        mode: this.mode,
+        state: this.state,
+        roundPhase: this.roundPhase,
+        countdownElapsedMs,
+        durSec: this.roundDurationSec,
+        remainingSec,
+        ready: Array.from(this.readyPlayers),
+        coopWave: this.coopWave,
+        coopTeamScore: this.coopTeamScore,
+        roster: this._serializePlayers()
+      }, fromPid);
+
+      this._renderLobbyPlayers();
+      this._renderReadyList();
+      this._broadcastRoster();
+      return;
+    }
+
+    if (msg.t === 'leave' && this.net.role === 'host') {
+      this._hostFinalizeDisconnect(resolvedPid);
+      return;
+    }
+
+    if (msg.t === 'room_rejected' && this.net.role === 'guest') {
+      this._rejectedByHost = true;
+      const reasonMap = {
+        in_progress: 'המשחק כבר התחיל',
+        room_full: 'החדר מלא',
+        session_expired: 'פג תוקף החיבור מחדש — החדר המשיך בלעדיך'
+      };
+      const errMsg = reasonMap[msg.reason] || msg.message || 'הכניסה לחדר נדחתה';
+      this._leaveMultiplayerRoom(false);
+      if (this.state !== 'menu') this.exitToMenu();
+      this._setMenuError(errMsg);
+      return;
+    }
+
+    if (msg.t === 'reconnect_accepted' && this.net.role === 'guest') {
+      this._cancelGuestReconnect();
+      if (!this._acceptStateSeq(msg)) return;
+      this.myId = msg.playerId || this.myId;
+      this.mode = msg.mode || this.mode;
+      this._applyRoster(msg.roster || []);
+      this.readyPlayers = new Set(msg.ready || []);
+      this.coopWave = msg.coopWave ?? this.coopWave;
+      this.coopTeamScore = msg.coopTeamScore ?? this.coopTeamScore;
+      if (msg.durSec) this.roundDurationSec = msg.durSec;
+      if (msg.state === 'playing') {
+        if (this.state === 'playing') {
+          this._restoreRoundPhaseFromReconnect(msg);
+        } else {
+          // Guest is back in the menu/lobby while the host is already in a match:
+          // set the match up first (async camera load), then restore the host's round phase.
+          const snap = { ...msg };
+          Promise.resolve(this._startMatch(msg.durSec)).then(() => {
+            if (this.state !== 'playing' || this.net.role !== 'guest') return;
+            this.readyPlayers = new Set(snap.ready || Array.from(this.readyPlayers));
+            this._restoreRoundPhaseFromReconnect(snap);
+            this._updateHud();
+          });
+        }
+      } else if (msg.state === 'ended') {
+        this._showRoundEnd();
+      }
+      this._saveSession();
+      this._updateHud();
+      this._toast('החיבור לחדר שוחזר ✓');
+      return;
+    }
+
     if (msg.t === 'color_change' && this.net.role === 'host') {
-      const p = this.players.get(fromPid);
+      const p = this.players.get(resolvedPid);
       if (!p) return;
-      const taken = Array.from(this.players.values()).filter((q) => q.id !== fromPid).map((q) => q.shirtColor);
+      const taken = Array.from(this.players.values()).filter((q) => q.id !== resolvedPid).map((q) => q.shirtColor);
       const color = pickFreeShirtColor(msg.shirtColor, taken);
       p.shirtColor = color;
-      if (color !== msg.shirtColor) this.net.send({ t: 'color_assigned', playerId: fromPid, shirtColor: color, reason: 'taken' }, fromPid);
+      if (color !== msg.shirtColor) this._sendToPlayer(resolvedPid, { t: 'color_assigned', playerId: resolvedPid, shirtColor: color, reason: 'taken' });
       this._renderLobbyPlayers();
       this._refreshShirtSwatches();
-      this.net.send({ t: 'roster', mode: this.mode, roster: this._serializePlayers() });
+      this._broadcastRoster();
       return;
     }
     if (msg.t === 'color_assigned') {
@@ -2012,6 +2563,7 @@ export class ARCombatGame {
         this.shirtColor = msg.shirtColor;
         const me = this.players.get(this.myId);
         if (me) me.shirtColor = msg.shirtColor;
+        this._saveSession();
         const lbl = (SHIRT_COLORS.find((c) => c.id === msg.shirtColor) || {}).label || msg.shirtColor;
         this._toast(`הצבע שבחרת תפוס — שובצת לצבע ${lbl}`);
         this._refreshShirtSwatches();
@@ -2020,15 +2572,16 @@ export class ARCombatGame {
     }
     if (msg.t === 'ready' && this.net.role === 'host') {
       this._pendingReady = this._pendingReady || new Set();
-      this._pendingReady.add(fromPid);
+      this._pendingReady.add(resolvedPid);
       if (this.state === 'playing') {
-        this.readyPlayers.add(fromPid);
+        this.readyPlayers.add(resolvedPid);
         this._renderReadyList();
         this._hostCheckAllReady();
       }
       return;
     }
     if (msg.t === 'ready_state' && this.net.role === 'guest') {
+      if (!this._acceptStateSeq(msg)) return;
       this.readyPlayers = new Set(msg.ready || []);
       this._renderReadyList();
       if (this.localReady && this.roundPhase === 'ready') {
@@ -2043,10 +2596,11 @@ export class ARCombatGame {
       return;
     }
     if (msg.t === 'pickup' && this.net.role === 'host') {
-      this._hostApplyPickup(fromPid, msg.pickupId, msg.kind);
+      this._hostApplyPickup(resolvedPid, msg.pickupId, msg.kind);
       return;
     }
     if (msg.t === 'pickup_applied') {
+      if (!this._acceptStateSeq(msg)) return;
       if (msg.roster) this._applyRoster(msg.roster);
       return;
     }
@@ -2055,8 +2609,8 @@ export class ARCombatGame {
       return;
     }
     if (msg.t === 'rematch_request' && this.net.role === 'host') {
-      this.rematchRequests.add(fromPid);
-      const p = this.players.get(fromPid);
+      this.rematchRequests.add(resolvedPid);
+      const p = this.players.get(resolvedPid);
       if (this.state === 'ended') {
         this._toast(`${p ? p.name : 'שחקן'} מבקש סיבוב חדש`);
         this._setRematchUi('host-requested');
@@ -2064,6 +2618,7 @@ export class ARCombatGame {
       return;
     }
     if (msg.t === 'roster') {
+      if (!this._acceptStateSeq(msg)) return;
       this.mode = msg.mode || this.mode;
       this._applyRoster(msg.roster || []);
       const me = this.players.get(this.myId);
@@ -2071,10 +2626,10 @@ export class ARCombatGame {
         this.shirtColor = me.shirtColor;
       }
       this._refreshShirtSwatches();
-      // A guest that became ready before the roster listed everyone: re-check on host
       return;
     }
     if (msg.t === 'start') {
+      if (!this._acceptStateSeq(msg)) return;
       this.mode = msg.mode || this.mode;
       if (msg.roster) this._applyRoster(msg.roster);
       $('round-end-overlay').classList.add('hidden');
@@ -2082,7 +2637,7 @@ export class ARCombatGame {
       return;
     }
     if (msg.t === 'hit' && this.net.role === 'host') {
-      this._hostApplyPvpHit(fromPid, msg.targetId, msg.weaponId, msg.dmg);
+      this._hostApplyPvpHit(resolvedPid, msg.targetId, msg.weaponId, msg.dmg);
       return;
     }
     if (msg.t === 'damage') {
@@ -2090,12 +2645,13 @@ export class ARCombatGame {
       return;
     }
     if (msg.t === 'respawn') {
+      if (!this._acceptStateSeq(msg)) return;
       if (msg.roster) this._applyRoster(msg.roster);
       if (msg.playerId === this.myId) this._onLocalRespawn();
       return;
     }
     if (msg.t === 'coop_hit' && this.net.role === 'host') {
-      this._hostApplyCoopHit(fromPid, msg.enemyId, msg.dmg, typeof msg.weaponId === 'string' ? msg.weaponId : null);
+      this._hostApplyCoopHit(resolvedPid, msg.enemyId, msg.dmg, typeof msg.weaponId === 'string' ? msg.weaponId : null);
       return;
     }
     if (msg.t === 'coop_state' && this.net.role === 'guest') {
@@ -2113,6 +2669,7 @@ export class ARCombatGame {
       return;
     }
     if (msg.t === 'round_end') {
+      if (!this._acceptStateSeq(msg)) return;
       if (msg.roster) this._applyRoster(msg.roster);
       this._showRoundEnd();
     }
@@ -2416,7 +2973,7 @@ export class ARCombatGame {
       $('hud-timer').textContent = `${mm}:${ss}`;
       if (remMs <= 0) {
         if (this.isMultiplayer && this.net.role === 'host') {
-          this.net.send({ t: 'round_end', roster: this._serializePlayers() });
+          this.net.send({ t: 'round_end', stateSeq: this._nextStateSeq(), roster: this._serializePlayers() });
         }
         this._showRoundEnd();
       }

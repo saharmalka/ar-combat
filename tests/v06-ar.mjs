@@ -857,14 +857,40 @@ try {
       const realRaf = window.requestAnimationFrame.bind(window);
       window.__rafPaused = false;
       window.__rafPending = [];
+      // Track outstanding window rAF callbacks (game.js is the only window rAF user), so the
+      // number of concurrent rAF chains can be checked deterministically, independent of frame rate.
+      const realCancel = window.cancelAnimationFrame.bind(window);
+      window.__rafOutstanding = new Set();
+      window.__rafMaxOutstanding = 0;
+      window.__rafKeyById = new Map();
+      let rafSeq = 0;
+      const schedule = (cb) => {
+        const key = 'r' + (++rafSeq);
+        window.__rafOutstanding.add(key);
+        window.__rafMaxOutstanding = Math.max(window.__rafMaxOutstanding, window.__rafOutstanding.size);
+        const id = realRaf((t) => { window.__rafOutstanding.delete(key); cb(t); });
+        window.__rafKeyById.set(id, key);
+        return id;
+      };
+      window.cancelAnimationFrame = (id) => {
+        const key = window.__rafKeyById.get(id);
+        if (key) window.__rafOutstanding.delete(key);
+        return realCancel(id);
+      };
       window.requestAnimationFrame = (cb) => {
-        if (window.__rafPaused) { window.__rafPending.push(cb); return -1; }
-        return realRaf(cb);
+        if (window.__rafPaused) {
+          const key = 'p' + (++rafSeq);
+          window.__rafOutstanding.add(key);
+          window.__rafMaxOutstanding = Math.max(window.__rafMaxOutstanding, window.__rafOutstanding.size);
+          window.__rafPending.push({ cb, key });
+          return -1;
+        }
+        return schedule(cb);
       };
       window.__resumeRaf = () => {
         window.__rafPaused = false;
         const pending = window.__rafPending.splice(0);
-        for (const cb of pending) realRaf(cb);
+        for (const { cb, key } of pending) { window.__rafOutstanding.delete(key); schedule(cb); }
       };
     });
 
@@ -940,6 +966,7 @@ try {
       const xrLoopActive = g._xrLoopActive;
       const xrEnabled = g.scene3d.renderer.xr.enabled;
       window.__resumeRaf();
+      window.__rafMaxOutstanding = window.__rafOutstanding.size;
       const r0 = g.scene3d.renderCount;
       await new Promise((r) => setTimeout(r, 1500));
       const r1 = g.scene3d.renderCount;
@@ -954,6 +981,7 @@ try {
         resumedRenders: r1 - r0,
         secondWindowRenders: g.scene3d.renderCount - r2,
         rafPaused: window.__rafPaused,
+        maxOutstandingRaf: window.__rafMaxOutstanding,
       };
     });
     assert.equal(exited.endedWithNull, true, 'renderer.setAnimationLoop(null) must be called on XR session end');
@@ -963,7 +991,9 @@ try {
     assert.equal(exited.status.trackingMode, 'gyro');
     assert.ok(exited.resumedRenders > 0, 'normal window rAF render loop must resume after XR exit');
     assert.ok(exited.secondWindowRenders > 0, 'normal loop must keep rendering after XR exit');
-    assert.ok(exited.secondWindowRenders <= exited.resumedRenders * 2 + 2, 'normal loop must resume as a single rAF chain (no duplicate chains)');
+    // Deterministic single-chain check: at most one window rAF callback outstanding at any time
+    // after resume (two chains would show 2+). Independent of frame-rate swings under load.
+    assert.equal(exited.maxOutstandingRaf, 1, 'normal loop must resume as a single rAF chain (no duplicate chains)');
     summary.xrRenderLoop = { started, driven, anchored, exited };
     await ctx.close();
   }

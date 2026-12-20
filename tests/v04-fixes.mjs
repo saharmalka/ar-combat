@@ -57,7 +57,7 @@ try {
   // ===== 1. Version + alpha transparency + ready phase & countdown before timer =====
   {
     const { ctx, page } = await newPage();
-    assert.match(await page.textContent('#app-version'), /^v0\.(4|5|6)\.\d+$/);
+    assert.match(await page.textContent('#app-version'), /^v0\.(4|5|6|7)\.\d+$/);
     await page.check('#chk-demo');
     await page.click('#btn-solo');
     await page.waitForSelector('#hud:not(.hidden)');
@@ -395,18 +395,34 @@ try {
     await joinRoom(guest, code);
     await host.waitForFunction(() => window.__game.players.size === 2, { timeout: 8000 });
     await host.click('#btn-start-match');
+    // Isolate this step: as soon as wave 1 spawns (during the countdown, before combat is live),
+    // postpone live co-op enemy attacks on the host so only the forced attacks below can damage
+    // players. Previously a live drone could hit the guest before or during the forced-damage
+    // check (shield 36 before it, or 22 instead of 36 after it).
+    await host.waitForFunction(() => window.__game.coopEnemies.size > 0, { timeout: 8000 });
+    await host.evaluate(() => {
+      const far = Date.now() + 10 * 60 * 1000;
+      for (const e of window.__game.coopEnemies.values()) { e.charging = false; e.nextAttackAt = far; }
+    });
     await Promise.all([live(host), live(guest)]);
     await guest.waitForFunction(() => window.__game.mode === 'coop', { timeout: 5000 });
-
-    // Force deterministic drone attacks: repeatedly trigger distribution until guest is hit
     const guestId = await guest.evaluate(() => window.__game.myId);
+    const before = await Promise.all([
+      guest.evaluate(() => window.__game.shield),
+      host.evaluate((id) => window.__game.players.get(id).shield, guestId)
+    ]);
+    assert.deepEqual(before, [50, 50], 'guest shield intact before forced drone damage');
+
+    // Force deterministic drone attacks: repeatedly trigger distribution until the host's
+    // authoritative record shows the guest was hit (checked on the host, synchronously, so a
+    // slow relay can never cause an extra forced attack on the guest).
     let guestHit = false;
     for (let i = 0; i < 6 && !guestHit; i++) {
       await host.evaluate(() => window.__game._distributeCoopEnemyAttack({ type: 'drone' }, 14));
-      await sleep(350);
-      guestHit = await guest.evaluate(() => window.__game.shield < 50 || window.__game.hp < 100);
+      guestHit = await host.evaluate((id) => window.__game.players.get(id).shield < 50, guestId);
     }
     assert.equal(guestHit, true, 'co-op drone damage must reach non-host client');
+    await guest.waitForFunction(() => window.__game.shield < 50 || window.__game.hp < 100, { timeout: 5000 });
     const gState = await guest.evaluate(() => ({
       shield: window.__game.shield,
       alert: document.getElementById('dmg-direction').textContent,

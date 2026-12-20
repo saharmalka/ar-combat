@@ -1397,3 +1397,115 @@ html, body {
   }
   .bg-radar { opacity: 0.25; }
 }
+
+
+/* =====================================================================
+   v0.7.0 MULTIPLAYER: QR JOIN, DEEP-LINK, RECONNECT & STATUS BADGES
+   ===================================================================== */
+.deeplink-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(56, 217, 255, 0.16), rgba(46, 229, 157, 0.1));
+  border: 1px solid rgba(56, 217, 255, 0.55);
+}
+.deeplink-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+.deeplink-copy strong { color: #e8fbff; font-size: 13px; }
+.deeplink-copy small { color: var(--text-muted); font-size: 11px; }
+.deeplink-actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+.lobby-qr-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(56, 217, 255, 0.25);
+}
+.lobby-qr-canvas {
+  width: 96px;
+  height: 96px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 3px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+}
+.lobby-qr-info {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+.lobby-qr-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #e8fbff;
+}
+.lobby-join-url {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: rgba(0, 0, 0, 0.28);
+  padding: 3px 6px;
+  border-radius: 6px;
+}
+.lobby-qr-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.status-badge.reconnecting {
+  background: rgba(255, 184, 77, 0.2);
+  border: 1px solid rgba(255, 184, 77, 0.65);
+  color: #ffe3b0;
+}
+.status-badge.disconnected {
+  background: rgba(255, 71, 87, 0.18);
+  border: 1px solid rgba(255, 71, 87, 0.6);
+  color: #ffb8bf;
+}
+
+.reconnect-banner {
+  position: fixed;
+  top: max(10px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: min(94vw, 560px);
+  width: max-content;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(18, 22, 34, 0.94);
+  border: 1px solid rgba(255, 184, 77, 0.7);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
+  color: #fff6e0;
+  font-size: 12px;
+  font-weight: 700;
+}
+.reconnect-copy { display: flex; align-items: center; gap: 8px; }
+.reconnect-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ffb84d;
+  box-shadow: 0 0 8px #ffb84d;
+  flex-shrink: 0;
+}
+.reconnect-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.host-dc-card { text-align: center; max-width: 400px; }
+.host-dc-card h3 { color: #ff8e97; margin-bottom: 8px; }
+.host-dc-card p { color: var(--text-muted); font-size: 13px; margin-bottom: 14px; }

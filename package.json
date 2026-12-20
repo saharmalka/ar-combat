@@ -1,6 +1,6 @@
 {
   "name": "ar-combat",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "AR Camera Multiplayer Tactical Shooter (Mobile-first Web PWA)",
   "type": "module",
   "scripts": {
@@ -8,12 +8,13 @@
     "build": "vite build",
     "build:pages": "VITE_RELAY=0 vite build",
     "serve": "node server.mjs 8080",
-    "test": "node tests/smoke.mjs && node tests/gyro-aim.mjs && node tests/pickups-and-pvp.mjs && node tests/v04-fixes.mjs && node tests/v05-ui.mjs && node tests/v06-ar.mjs"
+    "test": "node tests/smoke.mjs && node tests/gyro-aim.mjs && node tests/pickups-and-pvp.mjs && node tests/v04-fixes.mjs && node tests/v05-ui.mjs && node tests/v06-ar.mjs && node tests/v07-multiplayer.mjs"
   },
   "dependencies": {
     "@tensorflow-models/coco-ssd": "^2.2.3",
     "@tensorflow/tfjs": "^4.22.0",
     "peerjs": "^1.5.5",
+    "qrcode": "^1.5.4",
     "three": "^0.175.0",
     "ws": "^8.18.0"
   },
