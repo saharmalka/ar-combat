@@ -151,7 +151,9 @@ try {
 
   // 3. Real 3D Holographic ADS on SCAR-L GLB -> capture v3-02-glb-ads.png
   await page.click('#btn-ads');
-  await page.waitForTimeout(550);
+  // Wait (up to 2000ms) for the ADS lerp to converge; under slow SwiftShader frames a fixed
+  // 550ms sleep could elapse before enough frames ran. Still verifies the lerp reaches ADS.
+  await page.waitForFunction(() => window.__game.scene3d.weapons.adsAmount > 0.85, { timeout: 2000 });
   const adsState = await page.evaluate(() => ({
     ads: window.__game.ads,
     adsAmount: window.__game.scene3d.weapons.adsAmount,
